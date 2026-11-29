@@ -23,7 +23,7 @@ export function esc(value: string): string {
 
 export function layout(title: string, body: string, here = "", options: { wide?: boolean; hideTitle?: boolean } = {}): string {
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${siteLang() === "en" ? "en" : "zh-CN"}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
