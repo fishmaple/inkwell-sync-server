@@ -21,6 +21,7 @@ import { HttpError } from "./http-error";
 import { logSlow } from "./perf";
 import { accessPage, accountPage, adminPage, installPage, installPs1, installSh, loginPage, messagePage, obsidianReturnPage, pairPage, withFrontendNav, type FrontendNavItem } from "../web/pages";
 import { findDemoNote, homePage, noteNotFoundPage, notePage, notesPage } from "../web/site";
+import { resolveSiteLang, SITE_LANG_COOKIE, siteLangCookie, withSiteLang } from "../web/i18n";
 import { createBlobStore } from "./storage";
 import { acceptServerUpload, directRequestValid, discardUpload, finishUpload, listTransferUrls, listVersionDownloads, serverDownload, serverVersionDownload, versionRequestValid } from "./urls";
 import { assertVersionId, forgetVersionBlobs, historyResponse, parseCheckpointUpload, parseHistoryOptions, parseRetentionBody, recordHistory, retentionFor, storeUploadedCheckpoint, toVersionInfo } from "./versions";
@@ -59,9 +60,17 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   const pairingRedeems: number[] = [];
 
   app.use("*", async (c, next) => {
-    await withFrontendNav(mount?.nav ?? [], async () => {
-      await next();
+    const resolved = resolveSiteLang({
+      query: c.req.query("lang"),
+      cookie: readCookie(c.req.header("cookie"), SITE_LANG_COOKIE),
+      acceptLanguage: c.req.header("accept-language"),
     });
+    if (resolved.cache) {
+      c.header("Set-Cookie", siteLangCookie(resolved.lang, isSecure(c)), { append: true });
+    }
+    await withSiteLang(resolved.lang, () => withFrontendNav(mount?.nav ?? [], async () => {
+      await next();
+    }));
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");

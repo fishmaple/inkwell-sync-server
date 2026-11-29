@@ -157,3 +157,149 @@ STORAGE=database</code></pre>
 export function findDemoNote(slug: string): DemoNote | undefined {
   return DEMO_NOTES.find((note) => note.slug === slug);
 }
+
+type DemoTranslation = Pick<DemoNote, "title" | "excerpt" | "read" | "tags" | "html">;
+
+const ENGLISH_NOTES: Record<string, DemoTranslation> = {
+  welcome: {
+    title: "Welcome to Inkwell: your notes, your server",
+    excerpt: "From Obsidian to your own machine, with no third-party cloud in between. Inkwell keeps sync, encryption, and version history under your control.",
+    read: "4 min",
+    tags: ["Getting started", "Self-hosted"],
+    html: `
+      <p class="ink-callout"><strong>This is a built-in demo note.</strong> The public site never reads or displays real notes from the server. Everything below exists to demonstrate the reading experience.</p>
+      <h2>Why keep sync in-house</h2>
+      <p>Notes often contain half-formed research, project logs, and private thoughts. Putting them into a service you cannot inspect, migrate, or reason about is a long-term risk.</p>
+      <p>Inkwell takes a direct approach: you deploy the server, you own the data directory, and the plugin only moves Obsidian changes to it.</p>
+      <h2>Three pieces</h2>
+      <ul>
+        <li><strong>Obsidian plugin</strong>: scans the vault, compares revisions, uploads changes, and handles conflicts.</li>
+        <li><strong>Sync server</strong>: stores ciphertext, versions, change logs, and storage metadata.</li>
+        <li><strong>Your storage</strong>: SQLite, PostgreSQL, MySQL, or object storage such as R2 and Qiniu.</li>
+      </ul>
+      <blockquote>The server records whether a vault is encrypted, but never stores the decryption key. With end-to-end encryption enabled, it only ever sees ciphertext.</blockquote>
+      <h2>Where to start</h2>
+      <p>Install the plugin, then ask the administrator for a pairing code and login key. In Obsidian, choose the open-source server, enter the address, pairing code, and key, then bind a remote vault.</p>
+      <p>After the first sync, each pass compares the file's <code>contentMac</code> and <code>rev</code>, so only actual changes travel over the network.</p>
+    `,
+  },
+  "e2ee-boundary": {
+    title: "End-to-end encryption: what can the server actually see?",
+    excerpt: "Paths, bodies, and versions are encrypted. The server knows a file changed, but not what it says.",
+    read: "5 min",
+    tags: ["Security", "E2EE"],
+    html: `
+      <h2>The key never leaves the device</h2>
+      <p>With end-to-end encryption on, the Obsidian plugin derives the content key locally and encrypts both the body and the path. The server receives ciphertext, fingerprints, and the metadata required for versioning.</p>
+      <p>The login key is only for authentication. It is not the note encryption key: an administrator can reset the login key, but cannot decrypt your notes.</p>
+      <h2>What an encrypted request looks like</h2>
+      <pre><code>{
+  "pathCipher": { "v": 1, "iv": "...", "ct": "..." },
+  "contentCipher": { "v": 1, "iv": "...", "ct": "..." },
+  "contentMac": "8f2d...",
+  "size": 18240,
+  "rev": 17
+}</code></pre>
+      <p>The server can store ciphertext, deduplicate by file ID, maintain revision chains, and hand download URLs back to devices. It cannot read the note.</p>
+      <h2>Plain vaults still have a place</h2>
+      <p>If recovery convenience matters more than zero knowledge, you can use a plaintext vault. The plugin and server mark the encryption state explicitly, and an encrypted vault never falls back to plaintext.</p>
+      <blockquote>Security is not over when a switch is flipped. What matters is knowing exactly what lives on the server and what stays on your machine.</blockquote>
+    `,
+  },
+  "first-sync": {
+    title: "Your first sync: from binding to the first revision",
+    excerpt: "A practical checklist for sign-in, binding, the first upload, and where the plugin needs to live.",
+    read: "3 min",
+    tags: ["Sync", "Checklist"],
+    html: `
+      <h2>1. Install and restart</h2>
+      <p>Place Inkwell Sync in <code>.obsidian/plugins/inkwell/</code>, then enable it under Community plugins. The site also provides a one-line installer.</p>
+      <h2>2. Sign in with a pairing code</h2>
+      <p>Choose the open-source server, then enter your own domain. The pairing code is the long-lived identity; the login key is only used during sign-in.</p>
+      <h2>3. Bind a remote vault</h2>
+      <p>The plugin suggests a remote vault based on the local name and selects a matching one by default. After binding, sync direction, conflict policy, and encryption have a clear scope.</p>
+      <h2>4. Check the first result</h2>
+      <ul>
+        <li>The status bar should move from pending to synced.</li>
+        <li>The server account page should list this vault.</li>
+        <li>Open a note on another device and confirm both path and body arrived correctly.</li>
+      </ul>
+      <p class="ink-callout">The most common first-sync mistake is ignoring exclusions and extension selection. Check which files should participate before watching the transfer count.</p>
+    `,
+  },
+  "history-and-conflicts": {
+    title: "History and conflicts: no silent overwrites",
+    excerpt: "How checkpoints and deltas combine, and why a conflict stops instead of guessing from modification time.",
+    read: "4 min",
+    tags: ["Versions", "Conflicts"],
+    html: `
+      <h2>Every upload is a revision</h2>
+      <p>The server keeps a revision chain per file. Ordinary edits are stored as deltas and periodically folded into checkpoints; large checkpoints go to object storage.</p>
+      <p>Automatic retention defaults to 100 versions and can be tuned per file. Any old version can be restored.</p>
+      <h2>Conflict is not an error</h2>
+      <p>When both local and remote changed relative to the last synced baseline, Inkwell does not pick a winner from modification time. The default policy preserves a conflict copy and lets you decide.</p>
+      <ul>
+        <li><strong>ask</strong>: open the conflict panel and choose item by item.</li>
+        <li><strong>snapshot</strong>: keep both sides and create a conflict copy.</li>
+        <li><strong>overwrite</strong>: explicitly take one side.</li>
+      </ul>
+      <h2>Push and pull are separate</h2>
+      <p>In push-only mode, automatic sync only uploads local changes. Remote changes appear as a pending-pull count in the status bar until you pull. This is easier to control on mobile or unstable networks.</p>
+    `,
+  },
+  "config-sync": {
+    title: "Bring your Obsidian configuration along",
+    excerpt: "Themes, hotkeys, third-party plugins, and CSS snippets can sync. Sensitive items stay under explicit control.",
+    read: "3 min",
+    tags: ["Config", "Plugins"],
+    html: `
+      <h2>The config folder is not in Vault.getFiles()</h2>
+      <p>Obsidian keeps settings in the hidden <code>.obsidian/</code> directory. The plugin scans it through the adapter and only syncs the categories you select, leaving caches and temporary files behind.</p>
+      <table class="ink-mini-table">
+        <tr><th>Category</th><th>Contents</th><th>Default</th></tr>
+        <tr><td>App and appearance</td><td>app.json, appearance.json</td><td>On</td></tr>
+        <tr><td>Plugin switches</td><td>core-plugins.json, community-plugins.json</td><td>On</td></tr>
+        <tr><td>Themes and snippets</td><td>CSS under themes/ and snippets/</td><td>On</td></tr>
+        <tr><td>Third-party plugins</td><td>Plugin code, manifests, styles, and data</td><td>On</td></tr>
+      </table>
+      <h2>Small files go inline</h2>
+      <p>App configuration is small enough to live inline in the server database. Third-party plugin code uses normal object storage instead, keeping large scripts out of SQLite.</p>
+      <blockquote>Inkwell's own plugin directory is never synced. Login tokens and the vault key stay on the current device.</blockquote>
+    `,
+  },
+  "deploy-checklist": {
+    title: "Self-hosting checklist: from zero to a working sync server",
+    excerpt: "One small server, a domain, a handful of environment variables, and optionally R2 object storage.",
+    read: "6 min",
+    tags: ["Deploy", "Operations"],
+    html: `
+      <h2>Minimum viable setup</h2>
+      <p>Get the Node service and reverse proxy running first, then decide whether data lives on local disk, in a database, or in object storage. SQLite is enough for personal use.</p>
+      <pre><code>PORT=8791
+DATA_DIR=/var/lib/inkwell
+SERVER_MODE=central
+REQUIRE_ENCRYPTION=false
+STORAGE=database</code></pre>
+      <h2>Recommended checks</h2>
+      <ul>
+        <li>HTTPS: plugin downloads and uploads go through the reverse proxy.</li>
+        <li>Backups: at least back up the data directory and database, and test a restore.</li>
+        <li>Admin key: stored in <code>admin.key</code>; never commit it.</li>
+        <li>Object storage: with R2, watch <code>BLOB_INLINE_MAX_BYTES</code> and the cleanup job.</li>
+      </ul>
+      <h2>After launch</h2>
+      <p>Create a pairing code, install the plugin, and validate upload, download, and delete on a small vault first. Then enable automatic sync and version retention for your main vault.</p>
+      <p class="ink-callout">Write down the server address, storage type, and backup method in an operations note. Those details matter more than "it works right now" when you migrate next time.</p>
+    `,
+  },
+};
+
+export function localizeDemoNote(note: DemoNote, lang: "zh" | "en"): DemoNote {
+  if (lang !== "en") return note;
+  const translated = ENGLISH_NOTES[note.slug];
+  return translated ? { ...note, ...translated } : note;
+}
+
+export function localizedDemoNotes(lang: "zh" | "en"): DemoNote[] {
+  return DEMO_NOTES.map((note) => localizeDemoNote(note, lang));
+}

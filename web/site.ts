@@ -1,5 +1,6 @@
-import { DEMO_NOTES, findDemoNote, type DemoNote } from "./demo-notes";
+import { DEMO_NOTES, findDemoNote, localizeDemoNote, localizedDemoNotes, type DemoNote } from "./demo-notes";
 import { esc, layout } from "./pages";
+import { siteLang, siteText } from "./i18n";
 
 const REPO = "https://github.com/fishmaple/inkwell-sync-server";
 
@@ -273,12 +274,12 @@ function noteKicker(note: DemoNote): string {
   return `<div class="ink-note-kicker">${note.tags.map((tag) => `<span class="ink-tag">${esc(tag)}</span>`).join("")}<span>${esc(note.date)}</span><span>${esc(note.read)}</span></div>`;
 }
 
-function notePane(note: DemoNote): string {
-  return `${noteKicker(note)}<h2>${esc(note.title)}</h2><div class="ink-note-prose">${note.html}</div><a class="ink-note-more" href="/notes/${esc(note.slug)}">打开完整笔记 <span>↗</span></a>`;
+function notePane(note: DemoNote, openLabel: string): string {
+  return `${noteKicker(note)}<h2>${esc(note.title)}</h2><div class="ink-note-prose">${note.html}</div><a class="ink-note-more" href="/notes/${esc(note.slug)}">${esc(openLabel)} <span>↗</span></a>`;
 }
 
-function noteList(): string {
-  return DEMO_NOTES.map((note, index) => `
+function noteList(notes: DemoNote[]): string {
+  return notes.map((note, index) => `
     <button type="button" class="ink-note-item${index === 0 ? " is-active" : ""}" data-note-slug="${esc(note.slug)}">
       <span class="ink-note-meta">${esc(note.date)} · ${esc(note.read)}</span>
       <span class="ink-note-title">${esc(note.title)}</span>
@@ -287,8 +288,8 @@ function noteList(): string {
   `).join("");
 }
 
-function noteData(): string {
-  return JSON.stringify(DEMO_NOTES.map((note) => ({
+function noteData(notes: DemoNote[]): string {
+  return JSON.stringify(notes.map((note) => ({
     slug: note.slug,
     title: note.title,
     date: note.date,
@@ -299,82 +300,85 @@ function noteData(): string {
 }
 
 export function homePage(options: { loggedIn: boolean }): string {
-  const initial = DEMO_NOTES[0];
+  const notes = localizedDemoNotes(siteLang());
+  const initial = notes[0] ?? DEMO_NOTES[0];
+  const openLabel = siteText("打开完整笔记", "Read full note");
   const account = options.loggedIn
-    ? `<a class="button ink-outline" href="/account">同步情况</a>`
-    : `<a class="button ink-outline" href="/login">登录</a>`;
+    ? `<a class="button ink-outline" href="/account">${siteText("同步情况", "Account")}</a>`
+    : `<a class="button ink-outline" href="/login">${siteText("登录", "Sign in")}</a>`;
   const body = `${siteStyle}
   <div class="ink-site">
     <section class="ink-hero">
       <div class="ink-hero-copy">
         <span class="ink-kicker">Open source · self-hosted</span>
-        <h1><span class="ink-hero-line">把 Obsidian，</span><span class="ink-hero-line is-accent">留在自己手里。</span></h1>
-        <p class="ink-hero-lead">开源、自部署的 Obsidian 同步服务。端到端加密、版本历史与冲突处理，都在你自己的机器上完成。</p>
+        <h1>${siteText('<span class="ink-hero-line">把 Obsidian，</span><span class="ink-hero-line is-accent">留在自己手里。</span>', '<span class="ink-hero-line">Keep Obsidian.</span><span class="ink-hero-line is-accent">Keep it yours.</span>')}</h1>
+        <p class="ink-hero-lead">${siteText("开源、自部署的 Obsidian 同步服务。端到端加密、版本历史与冲突处理，都在你自己的机器上完成。", "An open-source, self-hosted sync service for Obsidian. End-to-end encryption, history, and conflict handling all run on your own machine.")}</p>
         <div class="ink-cta-row">
-          <a class="button ink-primary" href="/install">安装插件</a>
-          <a class="button ink-outline" href="/notes">浏览示例笔记</a>
+          <a class="button ink-primary" href="/install">${siteText("安装插件", "Install plugin")}</a>
+          <a class="button ink-outline" href="/notes">${siteText("浏览示例笔记", "Browse demo notes")}</a>
           <a class="button ink-outline" href="${REPO}" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
-        <div class="ink-trust"><span>按库 E2EE</span><span>自部署</span><span>版本可恢复</span><span>Obsidian 原生</span></div>
+        <div class="ink-trust"><span>${siteText("按库 E2EE", "E2EE per vault")}</span><span>${siteText("自部署", "Self-hosted")}</span><span>${siteText("版本可恢复", "Restorable history")}</span><span>${siteText("Obsidian 原生", "Native Obsidian")}</span></div>
       </div>
       <div class="ink-hero-panel">
         <div class="ink-demo ink-hero-demo">
-          <div class="ink-demo-bar"><span class="ink-demo-dots"><i></i><i></i><i></i></span><b>示例库 / inkwell-notes</b><span class="ink-demo-badge">内置演示</span></div>
+          <div class="ink-demo-bar"><span class="ink-demo-dots"><i></i><i></i><i></i></span><b>${siteText("示例库", "Demo vault")} / inkwell-notes</b><span class="ink-demo-badge">${siteText("内置演示", "Live demo")}</span></div>
           <div class="ink-demo-body">
-            <aside class="ink-demo-list" aria-label="示例笔记列表">${noteList()}</aside>
-            <article class="ink-note-pane" id="ink-note-pane">${notePane(initial)}</article>
+            <aside class="ink-demo-list" aria-label="${siteText("示例笔记列表", "Demo note list")}">${noteList(notes)}</aside>
+            <article class="ink-note-pane" id="ink-note-pane">${notePane(initial, openLabel)}</article>
           </div>
         </div>
-        <div class="ink-demo-foot"><span>示例内容 · 不读取服务器真实笔记</span><a href="/notes">全部示例笔记 ↗</a></div>
+        <div class="ink-demo-foot"><span>${siteText("示例内容 · 不读取服务器真实笔记", "Demo content · no real vault data")}</span><a href="/notes">${siteText("全部示例笔记", "All demo notes")} ↗</a></div>
       </div>
     </section>
     <div class="ink-metrics">
-      <div class="ink-metric"><strong>0</strong><span>离开设备的明文密钥</span></div>
-      <div class="ink-metric"><strong>3</strong><span>数据库 / 本地磁盘 / 对象存储</span></div>
-      <div class="ink-metric"><strong>100%</strong><span>可自托管、可迁移的数据目录</span></div>
+      <div class="ink-metric"><strong>0</strong><span>${siteText("离开设备的明文密钥", "Plaintext keys leaving the device")}</span></div>
+      <div class="ink-metric"><strong>3</strong><span>${siteText("数据库 / 本地磁盘 / 对象存储", "Database / local disk / object storage")}</span></div>
+      <div class="ink-metric"><strong>100%</strong><span>${siteText("可自托管、可迁移的数据目录", "Self-hostable, portable data directory")}</span></div>
     </div>
     <section class="ink-section">
       <div class="ink-section-head">
-        <div><span class="ink-kicker">How it flows</span><h2>一条只属于你的同步链路</h2></div>
-        <p>Obsidian 负责编辑，Inkwell 负责版本与传输，最后一跳落在你自己的存储里。</p>
+        <div><span class="ink-kicker">How it flows</span><h2>${siteText("一条只属于你的同步链路", "A sync path that belongs to you")}</h2></div>
+        <p>${siteText("Obsidian 负责编辑，Inkwell 负责版本与传输，最后一跳落在你自己的存储里。", "Obsidian handles editing, Inkwell handles versions and transfer, and the last hop lands in storage you own.")}</p>
       </div>
       <div class="ink-pipeline">
-        <div class="ink-pipeline-node"><span class="badge">01</span><div><strong>Obsidian</strong><small>本地库 · 插件扫描</small></div></div>
+        <div class="ink-pipeline-node"><span class="badge">01</span><div><strong>Obsidian</strong><small>${siteText("本地库 · 插件扫描", "Local vault · plugin scan")}</small></div></div>
         <div class="ink-pipeline-arrow">→</div>
-        <div class="ink-pipeline-node"><span class="badge">02</span><div><strong>Inkwell Sync</strong><small>加密 · 版本 · 冲突</small></div></div>
+        <div class="ink-pipeline-node"><span class="badge">02</span><div><strong>Inkwell Sync</strong><small>${siteText("加密 · 版本 · 冲突", "Encryption · versions · conflicts")}</small></div></div>
         <div class="ink-pipeline-arrow">→</div>
-        <div class="ink-pipeline-node"><span class="badge">03</span><div><strong>Your storage</strong><small>SQLite / R2 / 七牛</small></div></div>
+        <div class="ink-pipeline-node"><span class="badge">03</span><div><strong>${siteText("你的存储", "Your storage")}</strong><small>${siteText("SQLite / R2 / 七牛", "SQLite / R2 / Qiniu")}</small></div></div>
       </div>
     </section>
     <section class="ink-section">
-      <div class="ink-section-head"><div><span class="ink-kicker">What is inside</span><h2>同步之外，还有一整套细节</h2></div><p>不是把文件丢进一个桶。Inkwell 处理的是版本、冲突和长期可恢复性。</p></div>
+      <div class="ink-section-head"><div><span class="ink-kicker">What is inside</span><h2>${siteText("同步之外，还有一整套细节", "More than moving bytes")}</h2></div><p>${siteText("不是把文件丢进一个桶。Inkwell 处理的是版本、冲突和长期可恢复性。", "This is not just dropping files into a bucket. Inkwell handles revisions, conflicts, and long-term recoverability.")}</p></div>
       <div class="ink-features">
-        <div class="ink-feature"><span class="num">01 / SECURITY</span><h3>端到端加密</h3><p>密钥只在本机派生。服务器保存 path cipher、content cipher 和版本元数据，不知道正文。</p></div>
-        <div class="ink-feature"><span class="num">02 / HISTORY</span><h3>版本历史</h3><p>delta 与 checkpoint 组合，自动保留可配置数量的版本，旧版本可以随时写回为新 revision。</p></div>
-        <div class="ink-feature"><span class="num">03 / CONFLICT</span><h3>冲突不静默覆盖</h3><p>本地和远端都改过时停下来，选择保留双方、逐项合并或明确覆盖，不用修改时间猜。</p></div>
-        <div class="ink-feature"><span class="num">04 / CONFIG</span><h3>配置一起走</h3><p>主题、CSS 片段、插件开关、第三方插件和其他 Obsidian 设置都能按分类同步。</p></div>
-        <div class="ink-feature"><span class="num">05 / STORAGE</span><h3>存储自由选择</h3><p>SQLite、PostgreSQL、MySQL，本地文件、数据库或 R2 / 七牛对象存储，按规模自己选。</p></div>
-        <div class="ink-feature"><span class="num">06 / CLIENT</span><h3>Obsidian 原生体验</h3><p>侧边栏状态、进度 toast、冲突面板、文件历史和设置页都在 Obsidian 里完成。</p></div>
+        <div class="ink-feature"><span class="num">01 / SECURITY</span><h3>${siteText("端到端加密", "End-to-end encryption")}</h3><p>${siteText("密钥只在本机派生。服务器保存 path cipher、content cipher 和版本元数据，不知道正文。", "Keys are derived locally. The server stores path ciphers, content ciphers, and version metadata, never the plaintext.")}</p></div>
+        <div class="ink-feature"><span class="num">02 / HISTORY</span><h3>${siteText("版本历史", "Revision history")}</h3><p>${siteText("delta 与 checkpoint 组合，自动保留可配置数量的版本，旧版本可以随时写回为新 revision。", "Deltas and checkpoints work together. Keep a configurable number of revisions and restore any old version as a new revision.")}</p></div>
+        <div class="ink-feature"><span class="num">03 / CONFLICT</span><h3>${siteText("冲突不静默覆盖", "No silent overwrites")}</h3><p>${siteText("本地和远端都改过时停下来，选择保留双方、逐项合并或明确覆盖，不用修改时间猜。", "When both sides changed, sync stops. Keep both, merge, or overwrite explicitly instead of guessing from mtime.")}</p></div>
+        <div class="ink-feature"><span class="num">04 / CONFIG</span><h3>${siteText("配置一起走", "Configuration travels too")}</h3><p>${siteText("主题、CSS 片段、插件开关、第三方插件和其他 Obsidian 设置都能按分类同步。", "Themes, CSS snippets, plugin switches, third-party plugins, and other Obsidian settings sync by category.")}</p></div>
+        <div class="ink-feature"><span class="num">05 / STORAGE</span><h3>${siteText("存储自由选择", "Choose your storage")}</h3><p>${siteText("SQLite、PostgreSQL、MySQL，本地文件、数据库或 R2 / 七牛对象存储，按规模自己选。", "SQLite, PostgreSQL, MySQL, local files, database blobs, or R2 / Qiniu object storage — pick what fits.")}</p></div>
+        <div class="ink-feature"><span class="num">06 / CLIENT</span><h3>${siteText("Obsidian 原生体验", "Native Obsidian experience")}</h3><p>${siteText("侧边栏状态、进度 toast、冲突面板、文件历史和设置页都在 Obsidian 里完成。", "Status bar, progress toasts, conflict panel, file history, and settings all live inside Obsidian.")}</p></div>
       </div>
     </section>
     <section class="ink-section">
-      <div class="ink-section-head"><div><span class="ink-kicker">Start small</span><h2>三步开始，先跑通一个库</h2></div><p>不需要先迁移全部数据。用一个测试库验证登录、上传、下载和版本恢复，再把主库接进来。</p></div>
+      <div class="ink-section-head"><div><span class="ink-kicker">Start small</span><h2>${siteText("三步开始，先跑通一个库", "Start small: get one vault working")}</h2></div><p>${siteText("不需要先迁移全部数据。用一个测试库验证登录、上传、下载和版本恢复，再把主库接进来。", "You do not need to migrate everything at once. Validate sign-in, upload, download, and restore on a test vault first.")}</p></div>
       <div class="ink-how">
-        <div class="ink-how-step"><span class="n">01</span><h3>安装插件</h3><p>复制官网命令，把 Inkwell Sync 装进当前库，重启 Obsidian 并启用。</p></div>
-        <div class="ink-how-step"><span class="n">02</span><h3>创建配对码</h3><p>管理员在管理页生成配对码和登录密钥。插件里选「开源版本」登录。</p></div>
-        <div class="ink-how-step"><span class="n">03</span><h3>绑定并验证</h3><p>绑定一个远端仓库，确认另一台设备能拉取同一篇笔记。之后再打开 E2EE 和自动同步。</p></div>
+        <div class="ink-how-step"><span class="n">01</span><h3>${siteText("安装插件", "Install the plugin")}</h3><p>${siteText("复制官网命令，把 Inkwell Sync 装进当前库，重启 Obsidian 并启用。", "Run the installer from this site, restart Obsidian, and enable Inkwell Sync in the current vault.")}</p></div>
+        <div class="ink-how-step"><span class="n">02</span><h3>${siteText("创建配对码", "Create a pairing code")}</h3><p>${siteText("管理员在管理页生成配对码和登录密钥。插件里选「开源版本」登录。", "An administrator creates a pairing code and login key. Choose the open-source server in the plugin and sign in.")}</p></div>
+        <div class="ink-how-step"><span class="n">03</span><h3>${siteText("绑定并验证", "Bind and verify")}</h3><p>${siteText("绑定一个远端仓库，确认另一台设备能拉取同一篇笔记。之后再打开 E2EE 和自动同步。", "Bind a remote vault and confirm another device can pull the same note. Then enable E2EE and automatic sync.")}</p></div>
       </div>
     </section>
     <section class="ink-cta">
-      <div><h2>你的笔记，值得一个自己的服务器。</h2><p>开源、可审计、可迁移。Inkwell 不会把你的库锁在某个云服务里。</p></div>
-      <div class="ink-cta-actions"><a class="button ink-primary" href="/install">安装插件</a><a class="button ink-outline" href="${REPO}" target="_blank" rel="noopener">查看源码 ↗</a>${account}</div>
+      <div><h2>${siteText("你的笔记，值得一个自己的服务器。", "Your notes deserve a server of their own.")}</h2><p>${siteText("开源、可审计、可迁移。Inkwell 不会把你的库锁在某个云服务里。", "Open source, auditable, portable. Inkwell does not lock your vault into someone else's cloud.")}</p></div>
+      <div class="ink-cta-actions"><a class="button ink-primary" href="/install">${siteText("安装插件", "Install plugin")}</a><a class="button ink-outline" href="${REPO}" target="_blank" rel="noopener">${siteText("查看源码", "View source")} ↗</a>${account}</div>
     </section>
   </div>
-  <script type="application/json" id="ink-note-data">${noteData()}</script>
+  <script type="application/json" id="ink-note-data">${noteData(notes)}</script>
   <script>
     (function () {
       var dataEl = document.getElementById("ink-note-data");
       var pane = document.getElementById("ink-note-pane");
+      var openLabel = ${JSON.stringify(openLabel)};
       if (!dataEl || !pane) return;
       var notes = JSON.parse(dataEl.textContent || "[]");
       var buttons = Array.from(document.querySelectorAll("[data-note-slug]"));
@@ -390,7 +394,7 @@ export function homePage(options: { loggedIn: boolean }): string {
         pane.innerHTML = '<div class="ink-note-kicker">' + tags + "<span>" + escapeHtml(note.date) + "</span><span>" + escapeHtml(note.read) + "</span></div>" +
           "<h2>" + escapeHtml(note.title) + "</h2>" +
           '<div class="ink-note-prose">' + note.html + "</div>" +
-          '<a class="ink-note-more" href="/notes/' + encodeURIComponent(note.slug) + '">打开完整笔记 <span>↗</span></a>';
+          '<a class="ink-note-more" href="/notes/' + encodeURIComponent(note.slug) + '">' + escapeHtml(openLabel) + ' <span>↗</span></a>';
         buttons.forEach(function (button) {
           button.classList.toggle("is-active", button.dataset.noteSlug === slug);
         });
@@ -404,72 +408,82 @@ export function homePage(options: { loggedIn: boolean }): string {
       if (hash && notes.some(function (note) { return note.slug === hash; })) render(hash, false);
     })();
   </script>`;
-  return layout("Inkwell · 自己的笔记，自己的服务器", body, "home", { wide: true, hideTitle: true });
+  return layout(siteText("Inkwell · 自己的笔记，自己的服务器", "Inkwell · your notes, your server"), body, "home", { wide: true, hideTitle: true });
 }
 
 export function notesPage(options: { loggedIn: boolean }): string {
-  const cards = DEMO_NOTES.map((note) => `
+  const notes = localizedDemoNotes(siteLang());
+  const cards = notes.map((note) => `
     <a class="ink-note-card" href="/notes/${esc(note.slug)}">
       ${noteKicker(note)}
       <h2>${esc(note.title)}</h2>
       <p>${esc(note.excerpt)}</p>
-      <div class="ink-note-card-foot"><span>打开笔记</span><span>↗</span></div>
+      <div class="ink-note-card-foot"><span>${siteText("打开笔记", "Open note")}</span><span>↗</span></div>
     </a>
   `).join("");
+  const account = options.loggedIn
+    ? `<a class="button ink-outline" href="/account">${siteText("同步情况", "Account")}</a>`
+    : `<a class="button ink-outline" href="/login">${siteText("登录", "Sign in")}</a>`;
   const body = `${siteStyle}<div class="ink-site">
     <section class="ink-notes-hero">
       <span class="ink-kicker" style="color:var(--ink-green)">Demo vault</span>
-      <h1>示例笔记</h1>
-      <p>下面是 Inkwell 内置的演示内容，用来展示笔记列表和阅读体验。它不会读取服务器上的真实笔记，也不代表你的加密数据。</p>
+      <h1>${siteText("示例笔记", "Demo notes")}</h1>
+      <p>${siteText("下面是 Inkwell 内置的演示内容，用来展示笔记列表和阅读体验。它不会读取服务器上的真实笔记，也不代表你的加密数据。", "These built-in notes demonstrate the list and reading experience. The site never reads real notes from the server, and this content is not part of your encrypted vault.")}</p>
     </section>
     <div class="ink-note-grid">${cards}</div>
     <section class="ink-cta" style="margin-top:44px">
-      <div><h2>准备好同步自己的库了吗？</h2><p>从安装插件开始，先在一个测试库上跑通。</p></div>
-      <div class="ink-cta-actions"><a class="button" href="/install">安装插件</a>${options.loggedIn ? '<a class="button secondary" href="/account">同步情况</a>' : '<a class="button secondary" href="/login">登录</a>'}</div>
+      <div><h2>${siteText("准备好同步自己的库了吗？", "Ready to sync your own vault?")}</h2><p>${siteText("从安装插件开始，先在一个测试库上跑通。", "Start by installing the plugin and validating it on a test vault.")}</p></div>
+      <div class="ink-cta-actions"><a class="button ink-primary" href="/install">${siteText("安装插件", "Install plugin")}</a>${account}</div>
     </section>
   </div>`;
-  return layout("示例笔记", body, "notes", { wide: true, hideTitle: true });
+  return layout(siteText("示例笔记", "Demo notes"), body, "notes", { wide: true, hideTitle: true });
 }
 
 export function notePage(note: DemoNote, options: { loggedIn: boolean }): string {
-  const index = DEMO_NOTES.indexOf(note);
-  const prev = index > 0 ? DEMO_NOTES[index - 1] : null;
-  const next = index >= 0 && index < DEMO_NOTES.length - 1 ? DEMO_NOTES[index + 1] : null;
+  const lang = siteLang();
+  const notes = localizedDemoNotes(lang);
+  const localized = localizeDemoNote(note, lang);
+  const index = DEMO_NOTES.findIndex((item) => item.slug === note.slug);
+  const prev = index > 0 ? notes[index - 1] : null;
+  const next = index >= 0 && index < notes.length - 1 ? notes[index + 1] : null;
   const nav = prev || next
     ? `<div class="ink-note-nav">
-        ${prev ? `<a href="/notes/${esc(prev.slug)}"><small>上一篇</small><strong>${esc(prev.title)}</strong></a>` : "<span></span>"}
-        ${next ? `<a class="next" href="/notes/${esc(next.slug)}"><small>下一篇</small><strong>${esc(next.title)}</strong></a>` : "<span></span>"}
+        ${prev ? `<a href="/notes/${esc(prev.slug)}"><small>${siteText("上一篇", "Previous")}</small><strong>${esc(prev.title)}</strong></a>` : "<span></span>"}
+        ${next ? `<a class="next" href="/notes/${esc(next.slug)}"><small>${siteText("下一篇", "Next")}</small><strong>${esc(next.title)}</strong></a>` : "<span></span>"}
       </div>`
     : "";
+  const account = options.loggedIn
+    ? `<a class="button ink-outline" href="/account">${siteText("同步情况", "Account")}</a>`
+    : `<a class="button ink-outline" href="/login">${siteText("登录", "Sign in")}</a>`;
   const body = `${siteStyle}<div class="ink-note-page ink-site">
-    <div class="ink-breadcrumb"><a href="/notes">示例笔记</a><span>/</span><span>${esc(note.tags[0] ?? "笔记")}</span></div>
+    <div class="ink-breadcrumb"><a href="/notes">${siteText("示例笔记", "Demo notes")}</a><span>/</span><span>${esc(localized.tags[0] ?? siteText("笔记", "Note"))}</span></div>
     <article>
       <header class="ink-note-page-head">
-        ${noteKicker(note)}
-        <h1>${esc(note.title)}</h1>
-        <p class="muted">这是内置示例内容，不读取服务器上的真实笔记。</p>
+        ${noteKicker(localized)}
+        <h1>${esc(localized.title)}</h1>
+        <p class="muted">${siteText("这是内置示例内容，不读取服务器上的真实笔记。", "This is built-in demo content. It does not read real notes from the server.")}</p>
       </header>
-      <div class="ink-note-prose">${note.html}</div>
+      <div class="ink-note-prose">${localized.html}</div>
     </article>
     ${nav}
     <section class="ink-cta" style="margin-top:44px">
-      <div><h2>把自己的库接进来</h2><p>Inkwell 开源、可自部署。安装插件后从一个测试库开始。</p></div>
-      <div class="ink-cta-actions"><a class="button" href="/install">安装插件</a>${options.loggedIn ? '<a class="button secondary" href="/account">同步情况</a>' : '<a class="button secondary" href="/login">登录</a>'}</div>
+      <div><h2>${siteText("把自己的库接进来", "Bring your own vault")}</h2><p>${siteText("Inkwell 开源、可自部署。安装插件后从一个测试库开始。", "Inkwell is open source and self-hosted. Install the plugin and start with a test vault.")}</p></div>
+      <div class="ink-cta-actions"><a class="button ink-primary" href="/install">${siteText("安装插件", "Install plugin")}</a>${account}</div>
     </section>
   </div>`;
-  return layout(note.title, body, "notes", { wide: true, hideTitle: true });
+  return layout(localized.title, body, "notes", { wide: true, hideTitle: true });
 }
 
 export function noteNotFoundPage(): string {
   const body = `${siteStyle}<div class="ink-site">
     <section class="ink-notes-hero">
       <span class="ink-kicker" style="color:var(--ink-green)">Demo vault</span>
-      <h1>这篇示例笔记不存在</h1>
-      <p>链接可能已经被移除。回到示例笔记列表继续浏览。</p>
-      <div class="ink-cta-row"><a class="button" href="/notes">查看示例笔记</a><a class="button secondary" href="/">回首页</a></div>
+      <h1>${siteText("这篇示例笔记不存在", "This demo note does not exist")}</h1>
+      <p>${siteText("链接可能已经被移除。回到示例笔记列表继续浏览。", "The link may have been removed. Go back to the demo note list to keep browsing.")}</p>
+      <div class="ink-cta-row"><a class="button ink-primary" href="/notes">${siteText("查看示例笔记", "Browse demo notes")}</a><a class="button ink-outline" href="/">${siteText("回首页", "Back home")}</a></div>
     </section>
   </div>`;
-  return layout("笔记不存在", body, "notes", { wide: true, hideTitle: true });
+  return layout(siteText("笔记不存在", "Note not found"), body, "notes", { wide: true, hideTitle: true });
 }
 
 export { findDemoNote };

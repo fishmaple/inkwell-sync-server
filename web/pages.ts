@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { siteLang, siteText } from "./i18n";
 
 export interface FrontendNavItem {
   href: string;
@@ -83,6 +84,10 @@ export function layout(title: string, body: string, here = "", options: { wide?:
     .topnav a { color: var(--muted); text-decoration: none; padding: 7px 10px; border-radius: 9px; font-size: 14px; }
     .topnav a:hover { color: var(--ink); background: #fff9ee; }
     .topnav a.is-here { color: var(--accent2); background: var(--soft); font-weight: 650; }
+    .lang-switch { display: flex; align-items: center; gap: 1px; margin-left: 3px; padding-left: 9px; border-left: 1px solid var(--line); font-size: 12px; }
+    .lang-switch a { padding: 4px 6px; border-radius: 6px; color: var(--muted); text-decoration: none; }
+    .lang-switch a.is-active { background: var(--soft); color: var(--accent2); font-weight: 650; }
+    .lang-switch span { color: var(--line); }
     main.site-inner { padding: 44px 0 72px; }
     h1 { font-size: clamp(30px, 4.6vw, 46px); line-height: 1.06; letter-spacing: -.045em; margin: 0 0 12px; font-weight: 760; }
     h2 { font-size: 20px; letter-spacing: -.02em; margin: 26px 0 10px; }
@@ -196,8 +201,8 @@ export function layout(title: string, body: string, here = "", options: { wide?:
     ${body}
   </main>
   <footer class="site-foot"><div class="site-inner">
-    <span>Inkwell · 开源自部署同步服务器</span>
-    <span><a href="/notes">示例笔记</a><a href="/install">安装插件</a><a href="/admin">服务器管理</a><a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub</a><a href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian</a></span>
+    <span>${siteText("Inkwell · 开源自部署同步服务器", "Inkwell · open-source self-hosted sync")}</span>
+    <span><a href="/notes">${siteText("示例笔记", "Demo notes")}</a><a href="/install">${siteText("安装插件", "Install")}</a><a href="/admin">${siteText("服务器管理", "Server admin")}</a><a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub</a><a href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian</a></span>
   </div></footer>
   <script>
     for (const input of document.querySelectorAll('input[name="code"]')) {
@@ -205,6 +210,11 @@ export function layout(title: string, body: string, here = "", options: { wide?:
         const upper = input.value.toUpperCase();
         if (input.value !== upper) input.value = upper;
       });
+    }
+    for (const link of document.querySelectorAll("[data-lang-switch]")) {
+      const url = new URL(location.href);
+      url.searchParams.set("lang", link.dataset.langSwitch);
+      link.href = url.pathname + "?" + url.searchParams.toString();
     }
   </script>
 </body>
@@ -215,7 +225,9 @@ function topNav(here: string): string {
   const item = (href: string, id: string, label: string) =>
     `<a href="${href}"${here === id ? ' class="is-here"' : ""}>${esc(label)}</a>`;
   const extra = (navStore.getStore() ?? []).map((link) => item(link.href, link.id, link.label)).join("");
-  return `<nav class="topnav">${item("/", "home", "首页")}${item("/notes", "notes", "示例笔记")}${item("/install", "install", "安装插件")}${item("/login", "login", "登录")}${item("/account", "account", "同步情况")}${item("/admin", "admin", "管理")}${extra}<a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub ↗</a></nav>`;
+  const lang = siteLang();
+  const switchLang = `<span class="lang-switch"><a href="?lang=zh" data-lang-switch="zh"${lang === "zh" ? ' class="is-active"' : ""}>中文</a><span>/</span><a href="?lang=en" data-lang-switch="en"${lang === "en" ? ' class="is-active"' : ""}>EN</a></span>`;
+  return `<nav class="topnav">${item("/", "home", siteText("首页", "Home"))}${item("/notes", "notes", siteText("示例笔记", "Demo notes"))}${item("/install", "install", siteText("安装插件", "Install"))}${item("/login", "login", siteText("登录", "Sign in"))}${item("/account", "account", siteText("同步情况", "Account"))}${item("/admin", "admin", siteText("管理", "Admin"))}${extra}<a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub ↗</a>${switchLang}</nav>`;
 }
 
 export function loginPage(options: {
@@ -234,7 +246,7 @@ export function loginPage(options: {
   const error = options.error ? `<p class="warn">${esc(options.error)}</p>` : "";
   const query = callbackQuery(options);
   const sso = options.oidc
-    ? `<a class="button" href="/auth/oidc/start${query}">使用 SSO 登录</a>`
+    ? `<a class="button" href="/auth/oidc/start${query}">${siteText("使用 SSO 登录", "Sign in with SSO")}</a>`
     : "";
   const hidden = back
     ? `<input type="hidden" name="return" value="obsidian"><input type="hidden" name="state" value="${state}"><input type="hidden" name="vault" value="${vault}">`
@@ -243,38 +255,38 @@ export function loginPage(options: {
     ? `<form method="post" action="/auth/dev/login">
         ${hidden}
         <div>
-          <label for="username">显示名</label>
+          <label for="username">${siteText("显示名", "Display name")}</label>
           <input id="username" name="username" autocomplete="username" minlength="2" maxlength="64" required>
         </div>
-        <button type="submit">进入</button>
-        <p class="muted">这是未配置 SSO 时的本地登录，同一个显示名会得到同一个账户 ID。</p>
+        <button type="submit">${siteText("进入", "Continue")}</button>
+        <p class="muted">${siteText("这是未配置 SSO 时的本地登录，同一个显示名会得到同一个账户 ID。", "Local sign-in for servers without SSO. The same display name maps to the same account ID.")}</p>
       </form>`
     : "";
   const pairing = `<form method="post" action="/auth/pair">
         ${hidden}
         <div>
-          <label for="code">配对码</label>
+          <label for="code">${siteText("配对码", "Pairing code")}</label>
           <input id="code" name="code" autocomplete="one-time-code" required>
         </div>
         <div>
-          <label for="secret">登录密钥</label>
+          <label for="secret">${siteText("登录密钥", "Login key")}</label>
           <input id="secret" name="secret" type="password" autocomplete="current-password" required>
         </div>
-        <button type="submit">登录</button>
+        <button type="submit">${siteText("登录", "Sign in")}</button>
       </form>`;
   const empty = "";
   const lead = back
-    ? "登录完成后会跳回 Obsidian，插件会自动填入账户。"
-    : "用配对码和登录密钥进入。";
-  return layout("登录", `
+    ? siteText("登录完成后会跳回 Obsidian，插件会自动填入账户。", "After sign-in you will return to Obsidian and the plugin will fill in the account.")
+    : siteText("用配对码和登录密钥进入。", "Sign in with your pairing code and login key.");
+  return layout(siteText("登录", "Sign in"), `
     <p>${lead}</p>
-    <p class="muted">在 Obsidian 里登录请回到插件，用配对码和登录密钥；这里的密码只用于网页管理。</p>
+    <p class="muted">${siteText("在 Obsidian 里登录请回到插件，用配对码和登录密钥；这里的密码只用于网页管理。", "To sign in from Obsidian, go back to the plugin and use the pairing code and login key. The web form is only for account management.")}</p>
     ${error}
     <div class="card">${pairing}${sso ? "<div style='height:16px'></div>" : ""}${sso}${dev ? "<div style='height:16px'></div>" : ""}${dev}${empty}</div>
     <div class="row" style="margin-top:18px">
-      <a class="button secondary" href="/">回首页</a>
-      <a class="button secondary" href="/install">先装插件</a>
-      <a class="button secondary" href="/account">同步情况</a>
+      <a class="button secondary" href="/">${siteText("回首页", "Back home")}</a>
+      <a class="button secondary" href="/install">${siteText("先装插件", "Install first")}</a>
+      <a class="button secondary" href="/account">${siteText("同步情况", "Sync status")}</a>
     </div>
   `, "login");
 }
@@ -283,16 +295,16 @@ export function obsidianReturnPage(code: string, state: string, vault: string): 
   const params = new URLSearchParams({ code, state });
   if (vault) params.set("vault", vault);
   const url = `obsidian://inkwell?${params.toString()}`;
-  return layout("回到 Obsidian", `
-    <p>登录完成，正在回到 Obsidian。</p>
+  return layout(siteText("回到 Obsidian", "Return to Obsidian"), `
+    <p>${siteText("登录完成，正在回到 Obsidian。", "Signed in. Returning to Obsidian.")}</p>
     <div class="card">
-      <p>如果浏览器没有自动跳转，点下面的按钮。</p>
-      <p><a class="button" href="${esc(url)}">返回 Obsidian</a></p>
-      <p class="muted">回到插件后，把当前库绑定到一个远端仓库，同步才会开始。</p>
+      <p>${siteText("如果浏览器没有自动跳转，点下面的按钮。", "If the browser did not redirect automatically, use the button below.")}</p>
+      <p><a class="button" href="${esc(url)}">${siteText("返回 Obsidian", "Return to Obsidian")}</a></p>
+      <p class="muted">${siteText("回到插件后，把当前库绑定到一个远端仓库，同步才会开始。", "Back in the plugin, bind this vault to a remote vault to start syncing.")}</p>
     </div>
     <div class="row" style="margin-top:18px">
-      <a class="button secondary" href="/account">查看同步情况</a>
-      <a class="button secondary" href="/">回首页</a>
+      <a class="button secondary" href="/account">${siteText("查看同步情况", "View sync status")}</a>
+      <a class="button secondary" href="/">${siteText("回首页", "Back home")}</a>
     </div>
     <script>location.replace(${JSON.stringify(url)});</script>
   `, "login");
@@ -559,8 +571,8 @@ export function homePage(options: { loggedIn: boolean }): string {
 
 export function installPage(origin: string): string {
   const base = origin.replace(/\/$/, "");
-  return layout("安装插件", `
-    <p class="lead">先用 Obsidian 打开一个库，再复制下面的一行命令到终端运行。装好后重启 Obsidian。</p>
+  return layout(siteText("安装插件", "Install plugin"), `
+    <p class="lead">${siteText("先用 Obsidian 打开一个库，再复制下面的一行命令到终端运行。装好后重启 Obsidian。", "Open a vault in Obsidian first, then run one of the commands below in a terminal. Restart Obsidian when it finishes.")}</p>
     <div class="feature-grid">
       <div class="card feature">
         <div class="eyebrow">Windows</div>
@@ -572,16 +584,16 @@ export function installPage(origin: string): string {
       </div>
     </div>
     <div class="card">
-      <h2 style="margin-top:0">安装说明</h2>
-      <p class="muted">命令会把插件放进这台电脑上已经打开过的库。新库如果还在限制模式，关掉一次限制模式就会出现。安装包按版本下载，并核对 SHA256。校验失败时不会写入任何库。</p>
+      <h2 style="margin-top:0">${siteText("安装说明", "Installation notes")}</h2>
+      <p class="muted">${siteText("命令会把插件放进这台电脑上已经打开过的库。新库如果还在限制模式，关掉一次限制模式就会出现。安装包按版本下载，并核对 SHA256。校验失败时不会写入任何库。", "The command installs the plugin into vaults that have already been opened on this computer. If a new vault is still in Restricted mode, turn that mode off once and the plugin will appear. Downloads are versioned and checked against SHA256 before anything is written.")}</p>
       <details>
-        <summary>macOS 安装失败排查</summary>
-        <p class="muted">macOS 上如果以前用 python.org 的 Python 安装失败，并提示 CERTIFICATE_VERIFY_FAILED，现在的命令优先使用系统自带的 curl，不再用 Python 下载。没有 curl 时才会退回 Python；那时请先运行 “/Applications/Python 3.x/Install Certificates.command”，或安装 curl。也可以加 <code>--vault 库路径</code>，只装进指定的库。</p>
+        <summary>${siteText("macOS 安装失败排查", "macOS installation troubleshooting")}</summary>
+        <p class="muted">${siteText("macOS 上如果以前用 python.org 的 Python 安装失败，并提示 CERTIFICATE_VERIFY_FAILED，现在的命令优先使用系统自带的 curl，不再用 Python 下载。没有 curl 时才会退回 Python；那时请先运行 “/Applications/Python 3.x/Install Certificates.command”，或安装 curl。也可以加 <code>--vault 库路径</code>，只装进指定的库。", "If a previous install using python.org Python failed with CERTIFICATE_VERIFY_FAILED, the current command prefers the system curl and no longer uses Python for downloads. It only falls back to Python when curl is missing; in that case run \"/Applications/Python 3.x/Install Certificates.command\" first, or install curl. You can also pass <code>--vault PATH</code> to target one vault.")}</p>
       </details>
       <div class="row" style="margin-top:16px">
-        <a class="button secondary" href="/">回首页</a>
-        <a class="button" href="/login">装好了，去登录</a>
-        <a class="button secondary" href="/account">查看同步情况</a>
+        <a class="button secondary" href="/">${siteText("回首页", "Back home")}</a>
+        <a class="button" href="/login">${siteText("装好了，去登录", "Installed — sign in")}</a>
+        <a class="button secondary" href="/account">${siteText("查看同步情况", "View sync status")}</a>
       </div>
     </div>
   `, "install");
@@ -879,9 +891,9 @@ export function adminPage(options: {
       <h2 style="margin-top:0">新建配对码</h2>
       <p>一个配对码就是一个账户。新建时会同时生成登录密钥，密钥只显示一次。客户端用「服务器地址 + 配对码 + 登录密钥」登录。</p>
       <form method="post" action="/pair">
-        <label for="code">配对码</label>
+        <label for="code">${siteText("配对码", "Pairing code")}</label>
         <input id="code" name="code" placeholder="留空随机，支持 -、英文、中文和数字，4 到 32 位">
-        <label for="secret">登录密钥</label>
+        <label for="secret">${siteText("登录密钥", "Login key")}</label>
         <input id="secret" name="secret" placeholder="留空随机，至少 16 位">
         <label for="label">备注</label>
         <input id="label" name="label" placeholder="可空">
