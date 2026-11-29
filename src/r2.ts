@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import type { R2Config } from "./config";
+import { logSlow, perfLog } from "./perf";
 
 export interface R2Credentials {
   accessKeyId: string;
@@ -64,6 +65,10 @@ export class R2Client {
     const body = Buffer.from(json, "utf8");
     const response = await this.request("PUT", blobKey(accountId, fileId), undefined, body);
     if (!response.ok) throw new Error(`R2 upload failed (${response.status})`);
+  }
+
+  async putInline(accountId: string, fileId: string, json: string): Promise<void> {
+    await this.put(accountId, fileId, json);
   }
 
   async get(accountId: string, fileId: string): Promise<string> {
@@ -131,7 +136,21 @@ export class R2Client {
     });
   }
 
+  presignDirectUpload(accountId: string, fileId: string, expiresSeconds: number, checksumSha256?: string): string {
+    return presignR2Url({
+      method: "PUT",
+      endpoint: this.endpoint,
+      bucket: this.bucket,
+      key: blobKey(accountId, fileId),
+      accessKeyId: this.credentials.accessKeyId,
+      secretAccessKey: this.credentials.secretAccessKey,
+      expiresSeconds,
+      checksumSha256,
+    });
+  }
+
   async stagingSize(accountId: string, fileId: string): Promise<number | undefined> {
+    const started = Date.now();
     const signed = signR2Request({
       method: "HEAD",
       endpoint: this.endpoint,
@@ -142,17 +161,20 @@ export class R2Client {
     });
     const response = await fetch(signed.url, {
       method: "HEAD",
-      headers: signed.headers,
+      // Cloudflare drops content-length on a gzip-negotiated HEAD, so ask for the raw size.
+      headers: { ...signed.headers, "accept-encoding": "identity" },
       signal: AbortSignal.timeout(120000),
     });
+    const length = Number(response.headers.get("content-length"));
+    logSlow("r2 HEAD staging", Date.now() - started, { status: response.status, size: Number.isSafeInteger(length) ? length : undefined });
     if (response.status === 404) return undefined;
     if (!response.ok) throw new Error(`R2 head failed (${response.status})`);
-    const length = Number(response.headers.get("content-length"));
     if (!Number.isSafeInteger(length) || length < 0) throw new Error("R2 head did not return a size");
     return length;
   }
 
   async copyStaging(accountId: string, fileId: string): Promise<void> {
+    const started = Date.now();
     const source = `/${this.bucket}/${stagingKey(accountId, fileId).split("/").map(encodeRfc3986).join("/")}`;
     const signed = signR2Request({
       method: "PUT",
@@ -170,6 +192,7 @@ export class R2Client {
       body: new Uint8Array(0),
       signal: AbortSignal.timeout(120000),
     });
+    logSlow("r2 COPY staging", Date.now() - started, { status: response.status, fileId });
     if (!response.ok) throw new Error(`R2 copy failed (${response.status})`);
   }
 
@@ -203,6 +226,7 @@ export class R2Client {
   }
 
   private async request(method: string, key: string, query?: Record<string, string>, body?: Buffer): Promise<{ ok: boolean; status: number; body: Uint8Array }> {
+    const started = Date.now();
     const signed = signR2Request({
       method,
       endpoint: this.endpoint,
@@ -219,7 +243,9 @@ export class R2Client {
       body: body ? new Uint8Array(body) : undefined,
       signal: AbortSignal.timeout(120000),
     });
-    return { ok: response.ok, status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
+    const bodyBytes = new Uint8Array(await response.arrayBuffer());
+    logSlow(`r2 ${method} ${key || this.bucket}`, Date.now() - started, { status: response.status, bytes: bodyBytes.byteLength });
+    return { ok: response.ok, status: response.status, body: bodyBytes };
   }
 }
 

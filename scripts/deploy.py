@@ -82,7 +82,7 @@ def main() -> None:
 def plugin_dir() -> Path:
     env = os.environ.get("CLIENT_DIR", "").strip()
     candidates = [Path(env)] if env else []
-    candidates.extend((ROOT.parent / "client", ROOT / "plugin"))
+    candidates.extend((ROOT.parent / "client", ROOT.parent / "inkwell-obsidian-sync", ROOT / "plugin"))
     for path in candidates:
         if (path / "manifest.json").is_file() and (path / "main.js").is_file():
             return path

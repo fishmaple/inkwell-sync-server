@@ -20,7 +20,7 @@ export function esc(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-export function layout(title: string, body: string, here = ""): string {
+export function layout(title: string, body: string, here = "", options: { wide?: boolean; hideTitle?: boolean } = {}): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -30,90 +30,183 @@ export function layout(title: string, body: string, here = ""): string {
   <link rel="icon" href="/favicon.png?v=3" type="image/png">
   <link rel="apple-touch-icon" href="/favicon.png?v=3">
   <style>
-    :root { color-scheme: light; }
+    :root {
+      color-scheme: light;
+      --bg: #f6f2e9;
+      --bg2: #efe8da;
+      --ink: #1b1a17;
+      --muted: #6d6559;
+      --line: #e5ddcc;
+      --card: #fffdf8;
+      --accent: #1f6f5c;
+      --accent2: #145244;
+      --soft: #e6f1ec;
+      --warn: #8a4b12;
+      --radius: 18px;
+      --shadow: 0 18px 45px rgba(47, 38, 22, .08);
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100vh;
-      background: #f3efe6;
-      color: #1d1a16;
-      font: 16px/1.6 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      font: 16px/1.65 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(900px 500px at 15% -10%, #fffdf7 0%, transparent 65%),
+        linear-gradient(180deg, var(--bg), var(--bg2));
     }
-    main { max-width: 760px; margin: 0 auto; padding: 48px 20px 64px; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #eee4d4; vertical-align: top; }
-    th { color: #6f675c; font-weight: 600; }
-    h1 { font-size: 28px; font-weight: 650; letter-spacing: -0.03em; margin: 0 0 8px; }
-    h2 { font-size: 16px; margin: 28px 0 8px; }
-    p, li { color: #3f3a33; }
-    .card {
-      background: #fffdf8;
-      border: 1px solid #e5dece;
-      border-radius: 16px;
-      padding: 22px;
-      margin-top: 18px;
+    .site-inner { width: min(1040px, calc(100% - 40px)); margin: 0 auto; }
+    .site-inner.wide { width: min(1180px, calc(100% - 40px)); }
+    .site-head {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(246, 242, 233, .82);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
     }
-    label { display: block; font-size: 14px; margin-bottom: 6px; }
-    input {
-      width: 100%;
-      border: 1px solid #d9d0c0;
-      background: #fff;
+    .site-head .site-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 0; }
+    .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); text-decoration: none; font-weight: 750; letter-spacing: -.02em; font-size: 18px; }
+    .brand-mark {
+      width: 32px;
+      height: 32px;
       border-radius: 10px;
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 800;
+      background: linear-gradient(135deg, var(--accent), #2f8b73);
+      box-shadow: 0 8px 18px rgba(31, 111, 92, .28);
+    }
+    .topnav { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .topnav a { color: var(--muted); text-decoration: none; padding: 7px 10px; border-radius: 9px; font-size: 14px; }
+    .topnav a:hover { color: var(--ink); background: #fff9ee; }
+    .topnav a.is-here { color: var(--accent2); background: var(--soft); font-weight: 650; }
+    main.site-inner { padding: 44px 0 72px; }
+    h1 { font-size: clamp(30px, 4.6vw, 46px); line-height: 1.06; letter-spacing: -.045em; margin: 0 0 12px; font-weight: 760; }
+    h2 { font-size: 20px; letter-spacing: -.02em; margin: 26px 0 10px; }
+    h3 { font-size: 15px; margin: 18px 0 8px; }
+    p, li { color: #3e3a33; }
+    .lead { font-size: 18px; color: var(--muted); max-width: 680px; margin: 0 0 24px; }
+    .eyebrow { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); font-weight: 700; margin: 0 0 10px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; margin-top: 18px; box-shadow: var(--shadow); }
+    .feature-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 22px 0; }
+    .feature { margin: 0; }
+    .feature h3 { margin: 0 0 6px; font-size: 16px; }
+    .feature p { margin: 0; color: var(--muted); font-size: 14px; }
+    .hero-actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 22px 0 8px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    label { display: block; font-size: 14px; margin-bottom: 6px; color: var(--muted); }
+    input, select, textarea {
+      width: 100%;
+      border: 1px solid #dcd3c2;
+      background: #fff;
+      border-radius: 11px;
       padding: 10px 12px;
       font: inherit;
+      color: var(--ink);
     }
+    input:focus, select:focus, textarea:focus { outline: 2px solid rgba(31, 111, 92, .18); border-color: var(--accent); }
+    input[name="code"] { text-transform: uppercase; }
     button, .button {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
       border: 0;
-      border-radius: 999px;
+      border-radius: 11px;
       padding: 10px 16px;
-      background: #23483d;
-      color: #f7f3ea;
+      background: linear-gradient(135deg, var(--accent), #2c816a);
+      color: #f8fffb;
       font: inherit;
+      font-weight: 650;
       text-decoration: none;
       cursor: pointer;
+      box-shadow: 0 8px 18px rgba(31, 111, 92, .20);
+      transition: transform .15s ease, box-shadow .15s ease, background .15s ease;
     }
-    button.secondary, .button.secondary { background: transparent; color: #23483d; border: 1px solid #23483d; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .id, pre.command {
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 14px;
-      word-break: break-all;
-      white-space: pre-wrap;
-      background: #f6f1e6;
-      border-radius: 10px;
-      padding: 10px 12px;
-    }
+    button:hover, .button:hover { transform: translateY(-1px); box-shadow: 0 12px 24px rgba(31, 111, 92, .26); }
+    button.secondary, .button.secondary { background: #fffdf8; color: var(--accent2); border: 1px solid var(--line); box-shadow: none; }
+    button.secondary:hover, .button.secondary:hover { border-color: var(--accent); box-shadow: none; }
+    button.ghost, .button.ghost { background: transparent; color: var(--muted); box-shadow: none; border: 1px solid transparent; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 12px 8px; border-bottom: 1px solid #efe8da; vertical-align: top; }
+    th { font-size: 12px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    tr:hover td { background: #fffaf0; }
+    .muted { color: var(--muted); font-size: 14px; }
+    .warn { color: var(--warn); font-size: 14px; }
+    .id, pre.command { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 14px; word-break: break-all; white-space: pre-wrap; }
+    pre.command { background: #15231e; color: #e8f5ef; border-radius: 14px; padding: 16px 18px; overflow: auto; }
+    .id { background: #f6f1e6; border-radius: 9px; padding: 3px 7px; display: inline-block; }
     .code {
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 32px;
-      letter-spacing: 0.18em;
-      margin: 8px 0 0;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: clamp(22px, 4vw, 34px);
+      letter-spacing: .14em;
+      background: var(--soft);
+      color: var(--accent2);
+      border: 1px dashed #bcd8cd;
+      border-radius: 14px;
+      padding: 14px 16px;
+      text-align: center;
+      margin: 8px 0;
     }
-    .muted { color: #6f675c; font-size: 14px; }
-    .warn { color: #8a4b12; }
     form { display: grid; gap: 12px; }
-    ol { padding-left: 18px; }
-    .topnav { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 22px; }
-    .topnav a {
-      color: #23483d;
-      text-decoration: none;
-      border: 1px solid #d9d0c0;
-      background: #fffdf8;
-      border-radius: 999px;
-      padding: 6px 12px;
-      font-size: 14px;
+    ol, ul { padding-left: 20px; }
+    .steps { counter-reset: step; list-style: none; padding: 0; display: grid; gap: 12px; }
+    .steps li { position: relative; padding-left: 38px; }
+    .steps li::before {
+      counter-increment: step;
+      content: counter(step);
+      position: absolute;
+      left: 0;
+      top: 1px;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--soft);
+      color: var(--accent2);
+      font-weight: 700;
+      font-size: 13px;
     }
-    .topnav a.is-here { background: #23483d; color: #f7f3ea; border-color: #23483d; }
-    a.inline { color: #23483d; }
+    details { border-top: 1px solid var(--line); padding: 12px 0; }
+    summary { cursor: pointer; color: var(--muted); font-weight: 650; }
+    a.inline { color: var(--accent2); text-decoration: none; border-bottom: 1px solid rgba(31, 111, 92, .28); }
+    a.inline:hover { border-bottom-color: var(--accent2); }
+    .site-foot { border-top: 1px solid var(--line); padding: 22px 0 38px; color: var(--muted); font-size: 13px; }
+    .site-foot .site-inner { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .site-foot a { color: var(--muted); text-decoration: none; margin-left: 12px; }
+    .site-foot a:hover { color: var(--accent2); }
+    @media (max-width: 720px) {
+      .site-head .site-inner { flex-direction: column; align-items: flex-start; }
+      .feature-grid { grid-template-columns: 1fr; }
+      main.site-inner { padding-top: 30px; }
+    }
   </style>
 </head>
 <body>
-  <main>
+  <header class="site-head"><div class="site-inner">
+    <a class="brand" href="/"><span class="brand-mark">I</span><span>Inkwell</span></a>
     ${topNav(here)}
-    <h1>${esc(title)}</h1>
+  </div></header>
+  <main class="site-inner${options.wide ? " wide" : ""}">
+    ${options.hideTitle ? "" : `<h1>${esc(title)}</h1>`}
     ${body}
   </main>
+  <footer class="site-foot"><div class="site-inner">
+    <span>Inkwell · 开源自部署同步服务器</span>
+    <span><a href="/notes">示例笔记</a><a href="/install">安装插件</a><a href="/admin">服务器管理</a><a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub</a><a href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian</a></span>
+  </div></footer>
+  <script>
+    for (const input of document.querySelectorAll('input[name="code"]')) {
+      input.addEventListener('input', () => {
+        const upper = input.value.toUpperCase();
+        if (input.value !== upper) input.value = upper;
+      });
+    }
+  </script>
 </body>
 </html>`;
 }
@@ -122,7 +215,7 @@ function topNav(here: string): string {
   const item = (href: string, id: string, label: string) =>
     `<a href="${href}"${here === id ? ' class="is-here"' : ""}>${esc(label)}</a>`;
   const extra = (navStore.getStore() ?? []).map((link) => item(link.href, link.id, link.label)).join("");
-  return `<nav class="topnav">${item("/", "home", "首页")}${item("/install", "install", "安装插件")}${item("/login", "login", "登录")}${item("/account", "account", "同步情况")}${item("/pair", "pair", "匹配码")}${extra}<a href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian 官网</a></nav>`;
+  return `<nav class="topnav">${item("/", "home", "首页")}${item("/notes", "notes", "示例笔记")}${item("/install", "install", "安装插件")}${item("/login", "login", "登录")}${item("/account", "account", "同步情况")}${item("/pair", "pair", "配对码")}${item("/admin", "admin", "管理")}${extra}<a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub</a><a href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian 官网</a></nav>`;
 }
 
 export function loginPage(options: {
@@ -157,26 +250,27 @@ export function loginPage(options: {
         <p class="muted">这是未配置 SSO 时的本地登录，同一个显示名会得到同一个账户 ID。</p>
       </form>`
     : "";
-  const password = `<form method="post" action="/auth/password">
+  const pairing = `<form method="post" action="/auth/pair">
         ${hidden}
         <div>
-          <label for="loginId">登录 ID</label>
-          <input id="loginId" name="loginId" autocomplete="username" required>
+          <label for="code">配对码</label>
+          <input id="code" name="code" autocomplete="one-time-code" required>
         </div>
         <div>
-          <label for="password">密码</label>
-          <input id="password" name="password" type="password" autocomplete="current-password" required>
+          <label for="secret">登录密钥</label>
+          <input id="secret" name="secret" type="password" autocomplete="current-password" required>
         </div>
         <button type="submit">登录</button>
       </form>`;
   const empty = "";
   const lead = back
     ? "登录完成后会跳回 Obsidian，插件会自动填入账户。"
-    : "用登录 ID 和密码进入。ID 就是 Obsidian 里显示的账户。";
+    : "用配对码和登录密钥进入。";
   return layout("登录", `
     <p>${lead}</p>
+    <p class="muted">在 Obsidian 里登录请回到插件，用配对码和登录密钥；这里的密码只用于网页管理。</p>
     ${error}
-    <div class="card">${password}${sso ? "<div style='height:16px'></div>" : ""}${sso}${dev ? "<div style='height:16px'></div>" : ""}${dev}${empty}</div>
+    <div class="card">${pairing}${sso ? "<div style='height:16px'></div>" : ""}${sso}${dev ? "<div style='height:16px'></div>" : ""}${dev}${empty}</div>
     <div class="row" style="margin-top:18px">
       <a class="button secondary" href="/">回首页</a>
       <a class="button secondary" href="/install">先装插件</a>
@@ -239,6 +333,7 @@ export function accessPage(error?: string): string {
 export function accountPage(options: {
   displayName: string;
   accountId: string;
+  loginCode: string;
   vaults: Array<{ id: string; name: string; files: number; bytes: number; lastSyncAt: number; encrypted?: boolean }>;
   recent: Array<{ vaultName: string; size: number; updatedAt: number; encoding: "e2ee" | "plain" }>;
   notice?: string;
@@ -293,8 +388,8 @@ export function accountPage(options: {
     ${notice}
     ${focus}
     <div class="card">
-      <div class="muted">账户 ID</div>
-      <div class="id" id="account-id">${esc(options.accountId)}</div>
+      <div class="muted">配对码</div>
+      <div class="id" id="account-id">${esc(options.loginCode || options.accountId)}</div>
       <div class="row" style="margin-top:12px">
         <button type="button" id="copy-id">复制</button>
         ${logout}
@@ -315,11 +410,11 @@ export function accountPage(options: {
       </table>
     </div>
     <div class="card">
-      <h2 style="margin-top:0">匹配码</h2>
-      <p>生成一张 10 分钟、一次性的匹配码，在另一台 Obsidian 里登录这个账户。匹配码不会新建账户。</p>
+      <h2 style="margin-top:0">配对码</h2>
+      <p>新建一个长期有效的配对码，并同时生成登录密钥。客户端用「配对码 + 登录密钥」登录这个账户；配对码可以重复使用。</p>
       <form method="post" action="/pair">
         <div class="row">
-          <button type="submit">生成匹配码</button>
+          <button type="submit">新建配对码</button>
           <a class="button secondary" href="/pair">查看说明</a>
         </div>
       </form>
@@ -327,10 +422,10 @@ export function accountPage(options: {
     <div class="card">
       <h2 style="margin-top:0">插件里怎么填</h2>
       <ol>
-        <li>Host：自建服务器地址。留空则使用插件里的公共服务器。</li>
-        <li>在插件里点「登录」。浏览器登录后会跳回 Obsidian。</li>
+        <li>服务器类型选「自部署服务器」，Host 填自建服务器地址（必填，没有默认值）。</li>
+        <li>登录密钥：由管理员在管理页生成并分发，长期有效。</li>
+        <li>在上方新建配对码，在插件里点「用配对码登录」。</li>
         <li>把当前库绑定到一个远端仓库。没绑定时加密是关的。</li>
-        <li>密钥：只有打开加密后才需要。在插件里随机生成并离线备份。丢了就解不开这些笔记。</li>
       </ol>
       <div class="row">
         <a class="button secondary" href="/">回首页</a>
@@ -355,88 +450,135 @@ export function accountPage(options: {
 export function pairPage(options: {
   origin: string;
   code?: string;
-  expiresAt?: number;
+  secret?: string;
   accountId?: string;
+  label?: string;
 }): string {
   const shown = options.code
     ? `<div class="card">
-        <div class="muted">此服务器的匹配码</div>
+        <div class="muted">配对码</div>
         <div class="code" id="pairing-code">${esc(options.code)}</div>
-        <p class="muted">账户 ${esc(options.accountId ?? "")} · ${esc(formatTime(options.expiresAt ?? 0))} 前有效 · 用一次就失效</p>
-        <button type="button" id="copy-code">复制匹配码</button>
-        <p class="muted">再生成一张会作废这一张。离开本页后不再显示，请先复制。码里没有 0、O、1、I。</p>
+        <div class="muted" style="margin-top:12px">登录密钥</div>
+        <div class="code" id="pairing-secret">${esc(options.secret ?? "")}</div>
+        <p class="muted">账户 ${esc(options.accountId ?? "")}${options.label ? ` · ${esc(options.label)}` : ""} · 配对码长期有效，可重复使用</p>
+        <p class="warn">登录密钥只显示这一次，请现在复制保存；重置密钥后旧密钥立即失效。</p>
+        <div class="row">
+          <button type="button" id="copy-code">复制配对码</button>
+          <button type="button" id="copy-secret">复制登录密钥</button>
+        </div>
       </div>`
     : `<div class="card">
-        <p>还没有新的匹配码。用已登录的账户，或由管理员，生成一张后会显示在这里。</p>
+        <p>还没有新建的配对码。先在<a class="inline" href="/admin">管理页</a>为账户新建一个。</p>
       </div>`;
-  return layout("匹配码", `
-    <p>匹配码把另一台 Obsidian 登进已有账户。它不会注册新账户。</p>
+  return layout("配对码", `
+    <p>配对码是长期标识，登录密钥是绑定在它上面的长期密码。两者一起用来登录 Obsidian，不需要网页密码。</p>
     ${shown}
     <div class="card">
       <h2 style="margin-top:0">怎么生成</h2>
       <ol>
-        <li>已有账户：登录后打开<a class="inline" href="/account">同步情况</a>，点「生成匹配码」。</li>
-        <li>管理员：打开管理页，在对应账户上点「生成匹配码」。</li>
+        <li>管理员打开<a class="inline" href="/admin">管理页</a>，在对应账户上点「新建配对码」。</li>
+        <li>新建成功后本页会显示配对码和登录密钥；登录密钥只显示一次，请立即复制。</li>
+        <li>配对码和登录密钥都可以自定义，留空则由服务器随机生成。</li>
+        <li>重置密钥会让旧密钥立即失效，需要把新密钥重新发给客户端。</li>
       </ol>
-      <p class="muted">10 分钟内有效，只能用一次。同一账户同时只有一张有效码。</p>
+      <p class="muted">配对码可以重复使用，不会过期；删除配对码后，客户端无法再用它登录。</p>
     </div>
     <div class="card">
       <h2 style="margin-top:0">在插件里填写</h2>
       <ol>
-        <li>Host：<span class="id">${esc(options.origin)}</span></li>
-        <li>匹配码：上面的 8 位码，可以写成 XXXX-XXXX。</li>
-        <li>点「用匹配码登录」。成功后按原来的流程绑定仓库。</li>
+        <li>服务器类型选「自部署服务器」。</li>
+        <li>服务器地址：<span class="id">${esc(options.origin)}</span></li>
+        <li>配对码：上面的 4×4 码，输入时会自动转成大写。</li>
+        <li>登录密钥：上面显示的那一串，长期有效，不会过期。</li>
+        <li>点「用配对码登录」。成功后按原来的流程绑定仓库。</li>
       </ol>
     </div>
     <script>
-      const button = document.getElementById("copy-code");
-      if (button) button.onclick = async () => {
-        const value = document.getElementById("pairing-code").textContent.trim();
+      const copyText = async (id, button) => {
+        const value = document.getElementById(id).textContent.trim();
+        if (!value) return;
         try {
           await navigator.clipboard.writeText(value);
           button.textContent = "已复制";
-        } catch (e) {
+        } catch (error) {
           button.textContent = "请手动复制";
         }
       };
+      const codeButton = document.getElementById("copy-code");
+      if (codeButton) codeButton.onclick = () => copyText("pairing-code", codeButton);
+      const secretButton = document.getElementById("copy-secret");
+      if (secretButton) secretButton.onclick = () => copyText("pairing-secret", secretButton);
     </script>
   `, "pair");
 }
 
 export function homePage(options: { loggedIn: boolean }): string {
   const next = options.loggedIn
-    ? `<a class="button" href="/account">查看同步情况</a>`
-    : `<a class="button" href="/login">登录</a>`;
-  return layout("Inkwell", `
-    <p>笔记留在你的 Obsidian 里。这台服务器只保存同步结果。端到端加密可以按库打开，密钥不上传。</p>
-    <div class="card">
-      <h2 style="margin-top:0">三步开始</h2>
-      <ol>
-        <li>还没有 Obsidian 的话，先去<a class="inline" href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian 官网</a>下载，并打开一个库。</li>
-        <li>到<a class="inline" href="/install">安装插件</a>，复制命令运行，然后重启 Obsidian。</li>
-        <li><a class="inline" href="/login">登录</a>，在插件里绑定远端仓库，再回来<a class="inline" href="/account">看同步情况</a>。</li>
-      </ol>
-      <div class="row">
-        <a class="button" href="/install">安装插件</a>
-        ${next}
-        <a class="button secondary" href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian 官网</a>
+    ? `<a class="button ghost" href="/account">查看同步情况</a>`
+    : `<a class="button ghost" href="/login">登录</a>`;
+  return layout("自己的笔记，自己的服务器", `
+    <p class="lead">Inkwell 把 Obsidian 库同步到你自己的服务器；端到端加密按库开启，密钥只留在本机。</p>
+    <div class="hero-actions">
+      <a class="button" href="/install">安装插件</a>
+      <a class="button secondary" href="/admin">服务器管理</a>
+      ${next}
+    </div>
+    <div class="feature-grid">
+      <div class="card feature">
+        <div class="eyebrow">E2EE</div>
+        <h3>端到端加密</h3>
+        <p>密钥只留在客户端，服务器只保存密文和版本。</p>
+      </div>
+      <div class="card feature">
+        <div class="eyebrow">Versioned</div>
+        <h3>按文件版本历史</h3>
+        <p>checkpoint 与 delta 结合，按需保留和恢复。</p>
+      </div>
+      <div class="card feature">
+        <div class="eyebrow">Self hosted</div>
+        <h3>自己的服务器</h3>
+        <p>SQLite / PostgreSQL / MySQL，本地文件或对象存储。</p>
+      </div>
+      <div class="card feature">
+        <div class="eyebrow">Obsidian</div>
+        <h3>原生插件</h3>
+        <p>在 Obsidian 里登录、绑定库、自动同步和冲突处理。</p>
       </div>
     </div>
+    <div class="card">
+      <h2 style="margin-top:0">三步开始</h2>
+      <ol class="steps">
+        <li>还没有 Obsidian 的话，先去 <a class="inline" href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian 官网</a>下载，并打开一个库。</li>
+        <li>到 <a class="inline" href="/install">安装插件</a>，复制命令运行，然后重启 Obsidian。</li>
+        <li>管理员在 <a class="inline" href="/admin">管理页</a>新建配对码和登录密钥；在插件里选「开源版本」，填服务器地址、配对码和登录密钥登录。</li>
+      </ol>
+    </div>
+    <p class="muted">第一次启动时服务器会生成管理密钥并打印在日志里，保存在数据目录的 admin.key；也可以用 ADMIN_KEY 环境变量固定。</p>
   `, "home");
 }
 
 export function installPage(origin: string): string {
   const base = origin.replace(/\/$/, "");
   return layout("安装插件", `
-    <p>先用 Obsidian 打开一个库，再复制下面这一行去终端运行。装好后重启 Obsidian。</p>
+    <p class="lead">先用 Obsidian 打开一个库，再复制下面的一行命令到终端运行。装好后重启 Obsidian。</p>
+    <div class="feature-grid">
+      <div class="card feature">
+        <div class="eyebrow">Windows</div>
+        <pre class="command">irm ${esc(base)}/install.ps1 | iex</pre>
+      </div>
+      <div class="card feature">
+        <div class="eyebrow">macOS / Linux</div>
+        <pre class="command">curl -fsSL ${esc(base)}/install.sh | bash</pre>
+      </div>
+    </div>
     <div class="card">
-      <p class="muted">Windows</p>
-      <pre class="command">irm ${esc(base)}/install.ps1 | iex</pre>
-      <p class="muted">macOS / Linux</p>
-      <pre class="command">curl -fsSL ${esc(base)}/install.sh | bash</pre>
+      <h2 style="margin-top:0">安装说明</h2>
       <p class="muted">命令会把插件放进这台电脑上已经打开过的库。新库如果还在限制模式，关掉一次限制模式就会出现。安装包按版本下载，并核对 SHA256。校验失败时不会写入任何库。</p>
-      <p class="muted">macOS 上如果以前用 python.org 的 Python 安装失败，并提示 CERTIFICATE_VERIFY_FAILED，现在的命令优先使用系统自带的 curl，不再用 Python 下载。没有 curl 时才会退回 Python；那时请先运行 “/Applications/Python 3.x/Install Certificates.command”，或安装 curl。也可以加 <code>--vault 库路径</code>，只装进指定的库。</p>
-      <div class="row" style="margin-top:12px">
+      <details>
+        <summary>macOS 安装失败排查</summary>
+        <p class="muted">macOS 上如果以前用 python.org 的 Python 安装失败，并提示 CERTIFICATE_VERIFY_FAILED，现在的命令优先使用系统自带的 curl，不再用 Python 下载。没有 curl 时才会退回 Python；那时请先运行 “/Applications/Python 3.x/Install Certificates.command”，或安装 curl。也可以加 <code>--vault 库路径</code>，只装进指定的库。</p>
+      </details>
+      <div class="row" style="margin-top:16px">
         <a class="button secondary" href="/">回首页</a>
         <a class="button" href="/login">装好了，去登录</a>
         <a class="button secondary" href="/account">查看同步情况</a>
@@ -694,12 +836,17 @@ export function adminPage(options: {
   locked?: boolean;
   badKey?: boolean;
   notice?: string;
-  accounts: { id: string; displayName: string; loginId: string }[];
-  created?: { loginId: string; password: string };
+  pairings: Array<{
+    code: string;
+    label: string;
+    createdAt: number;
+    lastUsedAt: number;
+  }>;
 }): string {
   if (options.locked) {
     return layout("管理登录", `
       <div class="card">
+        <p>管理密钥在服务器第一次启动时生成，打印在启动日志里，并保存在数据目录的 <code>admin.key</code>；也可以用 <code>ADMIN_KEY</code> 环境变量固定。</p>
         <form method="post" action="/admin/login">
           <label for="key">管理密钥</label>
           <input id="key" name="key" type="password" required>
@@ -707,47 +854,47 @@ export function adminPage(options: {
         </form>
         ${options.badKey ? `<p class="warn">密钥不对</p>` : ""}
       </div>
-    `);
+    `, "admin");
   }
-  const rows = options.accounts.map((account) => `<tr>
-    <td class="id">${esc(account.loginId || "未分配")}</td>
-    <td>${esc(account.displayName)}</td>
-    <td class="id">${esc(account.id)}</td>
+  const pairingRows = options.pairings.map((pairing) => `<tr>
+    <td class="id">${esc(pairing.code)}</td>
+    <td>${esc(pairing.label || "—")}</td>
+    <td>${esc(formatTime(pairing.createdAt))}</td>
+    <td>${pairing.lastUsedAt ? esc(formatTime(pairing.lastUsedAt)) : "未使用"}</td>
     <td>
-      <form method="post" action="/admin/reset">
-        <input type="hidden" name="accountId" value="${esc(account.id)}">
-        <input name="loginId" placeholder="登录 ID" value="${esc(account.loginId)}" required>
-        <button type="submit">重置密码</button>
+      <form method="post" action="/admin/pairing/reset">
+        <input type="hidden" name="code" value="${esc(pairing.code)}">
+        <button type="submit">重置密钥</button>
       </form>
-      <form method="post" action="/pair" style="margin-top:8px">
-        <input type="hidden" name="accountId" value="${esc(account.id)}">
-        <button type="submit">生成匹配码</button>
+      <form method="post" action="/admin/pairing/delete" style="margin-top:8px">
+        <input type="hidden" name="code" value="${esc(pairing.code)}">
+        <button type="submit">删除</button>
       </form>
     </td>
   </tr>`).join("");
-  const created = options.created
-    ? `<p class="warn">新密码只显示这一次。登录 ID ${esc(options.created.loginId)}，密码 ${esc(options.created.password)}</p>`
-    : "";
-  return layout("管理登录 ID", `
+  return layout("服务器管理", `
+    <p>管理密钥在第一次启动时生成，保存在数据目录的 <code>admin.key</code>，也可以用 <code>ADMIN_KEY</code> 环境变量固定。</p>
     ${options.notice ? `<p>${esc(options.notice)}</p>` : ""}
-    ${created}
     <div class="card">
-      <h2 style="margin-top:0">已有账户</h2>
-      <table>
-        <tr><th>登录 ID</th><th>显示名</th><th>账户</th><th></th></tr>
-        ${rows || "<tr><td colspan='4'>还没有账户</td></tr>"}
-      </table>
-    </div>
-    <div class="card">
-      <h2 style="margin-top:0">新建登录 ID</h2>
-      <form method="post" action="/admin/users">
-        <label for="loginId">登录 ID</label>
-        <input id="loginId" name="loginId" required>
-        <label for="accountId">绑定已有账户（可空）</label>
-        <input id="accountId" name="accountId">
-        <p class="muted">密码随机生成，只显示一次。填写账户 ID 会把这个登录 ID 接到已有数据上。</p>
-        <button type="submit">创建</button>
+      <h2 style="margin-top:0">新建配对码</h2>
+      <p>一个配对码就是一个账户。新建时会同时生成登录密钥，密钥只显示一次。客户端用「服务器地址 + 配对码 + 登录密钥」登录。</p>
+      <form method="post" action="/pair">
+        <label for="code">配对码</label>
+        <input id="code" name="code" placeholder="留空随机，支持 -、英文、中文和数字，4 到 32 位">
+        <label for="secret">登录密钥</label>
+        <input id="secret" name="secret" placeholder="留空随机，至少 16 位">
+        <label for="label">备注</label>
+        <input id="label" name="label" placeholder="可空">
+        <button type="submit">新建配对码</button>
       </form>
     </div>
-  `);
+    <div class="card">
+      <h2 style="margin-top:0">已有配对码</h2>
+      <p>重置密钥会让旧密钥立即失效；删除会同时删除该配对码对应的账户和同步数据。</p>
+      <table>
+        <tr><th>配对码</th><th>备注</th><th>创建</th><th>最近使用</th><th></th></tr>
+        ${pairingRows || "<tr><td colspan='5'>还没有配对码</td></tr>"}
+      </table>
+    </div>
+  `, "admin");
 }
