@@ -150,6 +150,7 @@ function testConfig(dir: string, extra: Partial<AppConfig> = {}): AppConfig {
     storage: { kind: "file" },
     sessionTtlMs: 30 * 24 * 60 * 60 * 1000,
     adminKey: "test-admin",
+    batchSize: 100,
     ...extra,
   };
 }

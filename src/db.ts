@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { logSlow } from "./perf";
 import { createHash } from "node:crypto";
 import { bytesToBase64Url, randomBytes } from "../shared/src/codec";
 import { emptyFlush, evaluateFlush, historyVersionsToDrop, type FlushWindow, type SyncTrigger, type VersionKind } from "../shared/src/history";
@@ -163,10 +165,72 @@ interface VersionSqlRow {
 }
 
 export class SyncDb {
-  constructor(private readonly sql: Queryable) {}
+  private txTail: Promise<void> = Promise.resolve();
+  private readonly inTransaction = new AsyncLocalStorage<boolean>();
+  private readonly sql: Queryable;
+
+  constructor(raw: Queryable) {
+    this.sql = this.serialize(raw);
+  }
 
   get dialect(): Queryable["dialect"] {
     return this.sql.dialect;
+  }
+
+  /**
+   * Every statement and transaction shares one database connection, so a plain
+   * query issued while a transaction is open would silently join that transaction.
+   * Serialize all access; statements inside a transaction re-enter without locking.
+   */
+  private serialize(raw: Queryable): Queryable {
+    const guarded = <T>(work: () => Promise<T>): Promise<T> => {
+      return this.inTransaction.getStore() ? work() : this.withLock("statement", work);
+    };
+    return {
+      dialect: raw.dialect,
+      exec: (statement) => guarded(() => raw.exec(statement)),
+      get: <T>(statement: string, params?: unknown[]) => guarded(() => raw.get<T>(statement, params)),
+      all: <T>(statement: string, params?: unknown[]) => guarded(() => raw.all<T>(statement, params)),
+      run: (statement, params) => guarded(() => raw.run(statement, params)),
+      close: () => guarded(() => raw.close()),
+    };
+  }
+
+  private async withLock<T>(label: string, work: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const previous = this.txTail;
+    this.txTail = new Promise<void>((resolve) => { release = resolve; });
+    const waiting = Date.now();
+    await previous;
+    logSlow("db lock wait", Date.now() - waiting, { op: label }, 200);
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+
+  private async transaction<T>(label: string, work: () => Promise<T>): Promise<T> {
+    const started = Date.now();
+    try {
+      return await this.withLock(label, () => this.inTransaction.run(true, async () => {
+        await this.beginWrite();
+        try {
+          const result = await work();
+          await this.sql.exec("COMMIT");
+          return result;
+        } catch (error) {
+          try {
+            await this.sql.exec("ROLLBACK");
+          } catch {
+            // The transaction may already be closed.
+          }
+          throw error;
+        }
+      }));
+    } finally {
+      logSlow(`tx ${label}`, Date.now() - started);
+    }
   }
 
   async close(): Promise<void> {
@@ -257,20 +321,176 @@ export class SyncDb {
     return row.account_id;
   }
 
-  async replacePairingCode(accountId: string, code: string, expiresAt: number): Promise<void> {
-    await this.sql.run("DELETE FROM pairing_codes WHERE account_id = ? OR expires_at <= ?", [accountId, Date.now()]);
-    await this.sql.run("INSERT INTO pairing_codes (code, account_id, expires_at) VALUES (?, ?, ?)", [code, accountId, expiresAt]);
+  async createPairingCode(input: {
+    code: string;
+    displayCode: string;
+    accountId: string;
+    label: string;
+    secretHash: string;
+    secretSalt: string;
+    createdAt: number;
+  }): Promise<void> {
+    await this.sql.run(
+      "INSERT INTO pairing_codes (code, display_code, account_id, label, secret_hash, secret_salt, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
+      [input.code, input.displayCode, input.accountId, input.label, input.secretHash, input.secretSalt, input.createdAt],
+    );
   }
 
-  async takePairingCode(code: string): Promise<string | undefined> {
-    const row = await this.sql.get<{ account_id: string; expires_at: number | string }>(
-      "SELECT account_id, expires_at FROM pairing_codes WHERE code = ?",
-      [code],
+  async listPairingCodes(): Promise<Array<{
+    code: string;
+    displayCode: string;
+    accountId: string;
+    label: string;
+    createdAt: number;
+    lastUsedAt: number;
+  }>> {
+    const rows = await this.sql.all<{
+      code: string;
+      display_code: string | null;
+      account_id: string;
+      label: string | null;
+      created_at: number | string | null;
+      last_used_at: number | string | null;
+    }>("SELECT code, display_code, account_id, label, created_at, last_used_at FROM pairing_codes ORDER BY created_at DESC");
+    return rows.map((row) => ({
+      code: row.code,
+      displayCode: row.display_code || row.code,
+      accountId: row.account_id,
+      label: row.label ?? "",
+      createdAt: Number(row.created_at ?? 0),
+      lastUsedAt: Number(row.last_used_at ?? 0),
+    }));
+  }
+
+  async findPairingCode(code: string): Promise<{
+    code: string;
+    displayCode: string;
+    accountId: string;
+    label: string;
+    secretHash: string;
+    secretSalt: string;
+  } | undefined> {
+    const row = await this.sql.get<{
+      code: string;
+      display_code: string | null;
+      account_id: string;
+      label: string | null;
+      secret_hash: string | null;
+      secret_salt: string | null;
+    }>("SELECT code, display_code, account_id, label, secret_hash, secret_salt FROM pairing_codes WHERE code = ?", [code]);
+    if (!row || !row.secret_hash || !row.secret_salt) return undefined;
+    return {
+      code: row.code,
+      displayCode: row.display_code || row.code,
+      accountId: row.account_id,
+      label: row.label ?? "",
+      secretHash: row.secret_hash,
+      secretSalt: row.secret_salt,
+    };
+  }
+
+  async touchPairingCode(code: string, at: number): Promise<void> {
+    await this.sql.run("UPDATE pairing_codes SET last_used_at = ? WHERE code = ?", [at, code]);
+  }
+
+  async deletePairingCode(code: string): Promise<boolean> {
+    return (await this.sql.run("DELETE FROM pairing_codes WHERE code = ?", [code])) > 0;
+  }
+
+  async resetPairingSecret(code: string, secretHash: string, secretSalt: string): Promise<boolean> {
+    return (await this.sql.run(
+      "UPDATE pairing_codes SET secret_hash = ?, secret_salt = ? WHERE code = ?",
+      [secretHash, secretSalt, code],
+    )) > 0;
+  }
+
+  async findPairingCodeByAccount(accountId: string): Promise<string | undefined> {
+    const row = await this.sql.get<{ code: string; display_code: string | null }>(
+      "SELECT code, display_code FROM pairing_codes WHERE account_id = ? ORDER BY created_at DESC LIMIT 1",
+      [accountId],
     );
-    if (!row) return undefined;
-    await this.sql.run("DELETE FROM pairing_codes WHERE code = ?", [code]);
-    if (Number(row.expires_at) <= Date.now()) return undefined;
-    return row.account_id;
+    return row ? (row.display_code || row.code) : undefined;
+  }
+
+  async enqueueBlobCleanup(accountId: string, kind: "file" | "version", ids: string[]): Promise<void> {
+    const now = Date.now();
+    for (const id of ids) {
+      try {
+        await this.sql.run(
+          "INSERT INTO blob_cleanup (account_id, kind, key_id, attempts, next_at, last_error) VALUES (?, ?, ?, 0, ?, '')",
+          [accountId, kind, id, now],
+        );
+      } catch {
+        // Already queued.
+      }
+    }
+  }
+
+  async listBlobCleanup(limit: number, now: number): Promise<Array<{
+    accountId: string;
+    kind: "file" | "version";
+    keyId: string;
+    attempts: number;
+  }>> {
+    const rows = await this.sql.all<{
+      account_id: string;
+      kind: string;
+      key_id: string;
+      attempts: number | string | null;
+    }>("SELECT account_id, kind, key_id, attempts FROM blob_cleanup WHERE next_at <= ? ORDER BY next_at LIMIT ?", [now, limit]);
+    return rows.map((row) => ({
+      accountId: row.account_id,
+      kind: row.kind === "version" ? "version" : "file",
+      keyId: row.key_id,
+      attempts: Number(row.attempts ?? 0),
+    }));
+  }
+
+  async completeBlobCleanup(accountId: string, kind: "file" | "version", keyId: string): Promise<void> {
+    await this.sql.run("DELETE FROM blob_cleanup WHERE account_id = ? AND kind = ? AND key_id = ?", [accountId, kind, keyId]);
+  }
+
+  async retryBlobCleanup(accountId: string, kind: "file" | "version", keyId: string, attempts: number, nextAt: number, error: string): Promise<void> {
+    await this.sql.run(
+      "UPDATE blob_cleanup SET attempts = ?, next_at = ?, last_error = ? WHERE account_id = ? AND kind = ? AND key_id = ?",
+      [attempts, nextAt, error.slice(0, 500), accountId, kind, keyId],
+    );
+  }
+
+  async deleteAccountData(accountId: string): Promise<{ fileIds: string[]; versionIds: string[] }> {
+    const files = await this.sql.all<{ file_id: string }>("SELECT file_id FROM objects WHERE account_id = ?", [accountId]);
+    const trashed = await this.sql.all<{ file_id: string }>("SELECT file_id FROM trash WHERE account_id = ?", [accountId]);
+    const versions = await this.sql.all<{ version_id: string }>("SELECT version_id FROM file_versions WHERE account_id = ?", [accountId]);
+    const fileIds = [...new Set([...files, ...trashed].map((row) => row.file_id))];
+    const versionIds = versions.map((row) => row.version_id);
+    await this.transaction("deleteAccountData", async () => {
+      for (const table of [
+        "version_patches",
+        "version_blobs",
+        "file_versions",
+        "file_retention",
+        "changes",
+        "vault_cursors",
+        "objects",
+        "blobs",
+        "upload_grants",
+        "upload_bodies",
+        "trash",
+        "object_hashes",
+        "vault_policies",
+        "account_policies",
+        "credentials",
+        "login_ids",
+        "api_tokens",
+        "device_codes",
+        "login_codes",
+        "pairing_codes",
+      ]) {
+        await this.sql.run(`DELETE FROM ${table} WHERE account_id = ?`, [accountId]);
+      }
+      await this.sql.run("DELETE FROM accounts WHERE id = ?", [accountId]);
+    });
+    return { fileIds, versionIds };
   }
 
   async upsertCredential(accountId: string, authKey: string): Promise<void> {
@@ -504,115 +724,102 @@ export class SyncDb {
     renamed = false,
     recordVersion?: (row: ObjectRow) => Promise<HistoryWriteResult>,
   ): Promise<PutRevisionResult> {
-    await this.sql.exec("BEGIN");
     try {
-      const existing = await this.findObject(row.accountId, row.fileId);
-      if (existing && existing.contentMac === row.contentMac && existing.encoding === row.encoding) {
-        const samePath = existing.vaultName === row.vaultName
-          && existing.pathMac !== ""
-          && existing.pathMac === row.pathMac;
-        const backfill = !renamed && existing.vaultName === row.vaultName
-          && (existing.pathMac === "" || existing.pathMac === row.pathMac);
-        if (samePath || backfill) {
-          if (existing.pathMac === "" && row.pathMac) {
-            await this.sql.run(
-              "UPDATE objects SET path_cipher = ?, path_mac = ? WHERE account_id = ? AND file_id = ?",
-              [row.pathCipher, row.pathMac, row.accountId, row.fileId],
-            );
+      return await this.transaction("putObjectRevision", async () => {
+        const existing = await this.findObject(row.accountId, row.fileId);
+        if (existing && existing.contentMac === row.contentMac && existing.encoding === row.encoding) {
+          const samePath = existing.vaultName === row.vaultName
+            && existing.pathMac !== ""
+            && existing.pathMac === row.pathMac;
+          const backfill = !renamed && existing.vaultName === row.vaultName
+            && (existing.pathMac === "" || existing.pathMac === row.pathMac);
+          if (samePath || backfill) {
+            if (existing.pathMac === "" && row.pathMac) {
+              await this.sql.run(
+                "UPDATE objects SET path_cipher = ?, path_mac = ? WHERE account_id = ? AND file_id = ?",
+                [row.pathCipher, row.pathMac, row.accountId, row.fileId],
+              );
+            }
+            return { status: "unchanged", row: existing, history: noHistory() };
           }
-          await this.sql.exec("COMMIT");
-          return { status: "unchanged", row: existing, history: noHistory() };
+          if (parentRev === null || parentRev !== existing.rev) {
+            return { status: "conflict", reason: "parent_rev", current: existing };
+          }
+          const moved: ObjectRow = {
+            ...existing,
+            vaultName: row.vaultName,
+            pathCipher: row.pathCipher,
+            pathMac: row.pathMac,
+            mtime: row.mtime,
+            rev: existing.rev + 1,
+            updatedAt: Date.now(),
+          };
+          const changed = await this.sql.run(`
+            UPDATE objects
+            SET vault_name = ?, path_cipher = ?, path_mac = ?, mtime = ?, updated_at = ?, rev = ?
+            WHERE account_id = ? AND file_id = ? AND rev = ?
+          `, [
+            moved.vaultName,
+            moved.pathCipher,
+            moved.pathMac,
+            moved.mtime,
+            moved.updatedAt,
+            moved.rev,
+            moved.accountId,
+            moved.fileId,
+            parentRev,
+          ]);
+          if (changed === 0) {
+            const current = await this.findObject(row.accountId, row.fileId);
+            return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
+          }
+          await this.appendChange(moved, "upsert");
+          const history = recordVersion ? await recordVersion(moved) : noHistory();
+          return { status: "updated", row: moved, history };
+        }
+        if (!existing) {
+          if (parentRev !== null) {
+            return { status: "conflict", reason: "deleted", current: null };
+          }
+          const created: ObjectRow = { ...row, rev: 1, updatedAt: Date.now() };
+          await this.insertObject(created);
+          await this.appendChange(created, "upsert");
+          await writeBlob();
+          const history = recordVersion ? await recordVersion(created) : noHistory();
+          return { status: "created", row: created, history };
         }
         if (parentRev === null || parentRev !== existing.rev) {
-          await this.sql.exec("COMMIT");
           return { status: "conflict", reason: "parent_rev", current: existing };
         }
-        const moved: ObjectRow = {
-          ...existing,
-          vaultName: row.vaultName,
-          pathCipher: row.pathCipher,
-          pathMac: row.pathMac,
-          mtime: row.mtime,
-          rev: existing.rev + 1,
-          updatedAt: Date.now(),
-        };
+        const updated: ObjectRow = { ...row, rev: existing.rev + 1, updatedAt: Date.now() };
         const changed = await this.sql.run(`
           UPDATE objects
-          SET vault_name = ?, path_cipher = ?, path_mac = ?, mtime = ?, updated_at = ?, rev = ?
+          SET vault_name = ?, path_cipher = ?, path_mac = ?, content_mac = ?, size = ?, mtime = ?, updated_at = ?, encoding = ?, rev = ?
           WHERE account_id = ? AND file_id = ? AND rev = ?
         `, [
-          moved.vaultName,
-          moved.pathCipher,
-          moved.pathMac,
-          moved.mtime,
-          moved.updatedAt,
-          moved.rev,
-          moved.accountId,
-          moved.fileId,
+          updated.vaultName,
+          updated.pathCipher,
+          updated.pathMac,
+          updated.contentMac,
+          updated.size,
+          updated.mtime,
+          updated.updatedAt,
+          updated.encoding,
+          updated.rev,
+          updated.accountId,
+          updated.fileId,
           parentRev,
         ]);
         if (changed === 0) {
           const current = await this.findObject(row.accountId, row.fileId);
-          await this.sql.exec("COMMIT");
           return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
         }
-        await this.appendChange(moved, "upsert");
-        const history = recordVersion ? await recordVersion(moved) : noHistory();
-        await this.sql.exec("COMMIT");
-        return { status: "updated", row: moved, history };
-      }
-      if (!existing) {
-        if (parentRev !== null) {
-          await this.sql.exec("COMMIT");
-          return { status: "conflict", reason: "deleted", current: null };
-        }
-        const created: ObjectRow = { ...row, rev: 1, updatedAt: Date.now() };
-        await this.insertObject(created);
-        await this.appendChange(created, "upsert");
+        await this.appendChange(updated, "upsert");
         await writeBlob();
-        const history = recordVersion ? await recordVersion(created) : noHistory();
-        await this.sql.exec("COMMIT");
-        return { status: "created", row: created, history };
-      }
-      if (parentRev === null || parentRev !== existing.rev) {
-        await this.sql.exec("COMMIT");
-        return { status: "conflict", reason: "parent_rev", current: existing };
-      }
-      const updated: ObjectRow = { ...row, rev: existing.rev + 1, updatedAt: Date.now() };
-      const changed = await this.sql.run(`
-        UPDATE objects
-        SET vault_name = ?, path_cipher = ?, path_mac = ?, content_mac = ?, size = ?, mtime = ?, updated_at = ?, encoding = ?, rev = ?
-        WHERE account_id = ? AND file_id = ? AND rev = ?
-      `, [
-        updated.vaultName,
-        updated.pathCipher,
-        updated.pathMac,
-        updated.contentMac,
-        updated.size,
-        updated.mtime,
-        updated.updatedAt,
-        updated.encoding,
-        updated.rev,
-        updated.accountId,
-        updated.fileId,
-        parentRev,
-      ]);
-      if (changed === 0) {
-        const current = await this.findObject(row.accountId, row.fileId);
-        await this.sql.exec("COMMIT");
-        return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
-      }
-      await this.appendChange(updated, "upsert");
-      await writeBlob();
-      const history = recordVersion ? await recordVersion(updated) : noHistory();
-      await this.sql.exec("COMMIT");
-      return { status: "updated", row: updated, history };
+        const history = recordVersion ? await recordVersion(updated) : noHistory();
+        return { status: "updated", row: updated, history };
+      });
     } catch (error) {
-      try {
-        await this.sql.exec("ROLLBACK");
-      } catch {
-        // The transaction may already be closed.
-      }
       if (isUniqueError(error)) {
         const current = await this.findObject(row.accountId, row.fileId);
         if (current) return { status: "conflict", reason: "parent_rev", current };
@@ -630,8 +837,7 @@ export class SyncDb {
 
   async deleteObjects(accountId: string, fileIds: string[], vaultName: string): Promise<string[]> {
     const removed: string[] = [];
-    await this.sql.exec("BEGIN");
-    try {
+    await this.transaction("deleteObjects", async () => {
       for (const fileId of fileIds) {
         const row = await this.findObject(accountId, fileId);
         if (!row || row.vaultName !== vaultName) continue;
@@ -640,30 +846,21 @@ export class SyncDb {
         await this.sql.run("DELETE FROM objects WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
         removed.push(fileId);
       }
-      await this.sql.exec("COMMIT");
-    } catch (error) {
-      await this.sql.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return removed;
   }
 
   async deleteUnnamed(accountId: string): Promise<string[]> {
     const rows = await this.listObjects(accountId, "");
     const removed: string[] = [];
-    await this.sql.exec("BEGIN");
-    try {
+    await this.transaction("deleteUnnamed", async () => {
       for (const row of rows) {
         await this.moveToTrash(row);
         await this.appendChange(row, "delete");
         await this.sql.run("DELETE FROM objects WHERE account_id = ? AND file_id = ?", [accountId, row.fileId]);
         removed.push(row.fileId);
       }
-      await this.sql.exec("COMMIT");
-    } catch (error) {
-      await this.sql.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return removed;
   }
 
@@ -736,8 +933,7 @@ export class SyncDb {
       ...trashed.map((row) => row.file_id),
       ...versionRows.map((row) => row.file_id),
     ]);
-    await this.sql.exec("BEGIN");
-    try {
+    await this.transaction("deleteVault", async () => {
       for (const fileId of retentionIds) {
         await this.sql.run("DELETE FROM file_retention WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
       }
@@ -748,11 +944,7 @@ export class SyncDb {
       await this.sql.run("DELETE FROM vault_cursors WHERE account_id = ? AND vault_name = ?", [accountId, vault.name]);
       await this.sql.run("DELETE FROM vault_policies WHERE account_id = ? AND vault_id = ?", [accountId, vaultId]);
       await this.sql.run("DELETE FROM trash WHERE account_id = ? AND vault_name = ?", [accountId, vault.name]);
-      await this.sql.exec("COMMIT");
-    } catch (error) {
-      await this.sql.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return {
       fileIds: [...files.map((file) => file.fileId), ...trashed.map((row) => row.file_id)],
       versionIds,
@@ -1008,8 +1200,7 @@ export class SyncDb {
   }
 
   async finishCheckpoint(row: FileVersionRow, autoLimit: number): Promise<HistoryWriteResult> {
-    await this.beginWrite();
-    try {
+    return this.transaction("finishCheckpoint", async () => {
       const tip = await this.lockTip(row.accountId, row.fileId);
       if (!tip || tip.rev !== row.tipRev || tip.contentMac !== row.contentMac || tip.encoding !== row.encoding) {
         throw new TipMovedError(tip ?? null);
@@ -1018,7 +1209,6 @@ export class SyncDb {
       if (latest && latest.kind === "checkpoint" && latest.tipRev === row.tipRev && latest.contentMac === row.contentMac) {
         await this.sealPendingDeltas(row.accountId, row.fileId, latest.versionId, latest.tipRev);
         const flush = evaluateFlush(await this.listPendingDeltaStats(row.accountId, row.fileId), Date.now());
-        await this.sql.exec("COMMIT");
         return { droppedVersionIds: [], versionId: latest.versionId, historyKind: "checkpoint", flush };
       }
       const stored = await this.insertFileVersion({
@@ -1028,16 +1218,8 @@ export class SyncDb {
       await this.sealPendingDeltas(row.accountId, row.fileId, stored.versionId, stored.tipRev);
       const droppedVersionIds = await this.dropExcessHistory(row.accountId, row.fileId, autoLimit);
       const flush = evaluateFlush(await this.listPendingDeltaStats(row.accountId, row.fileId), Date.now());
-      await this.sql.exec("COMMIT");
       return { droppedVersionIds, versionId: stored.versionId, historyKind: "checkpoint", flush };
-    } catch (error) {
-      try {
-        await this.sql.exec("ROLLBACK");
-      } catch {
-        // The transaction may already be closed.
-      }
-      throw error;
-    }
+    });
   }
 
   private async beginWrite(): Promise<void> {
@@ -1060,8 +1242,7 @@ export class SyncDb {
       WHERE account_id = ? AND vault_name = ? AND encoding = 'plain'
     `, [accountId, vaultName]);
     const ids = rows.map((row) => row.version_id);
-    await this.sql.exec("BEGIN");
-    try {
+    await this.transaction("deletePlaintextVersions", async () => {
       for (const versionId of ids) {
         await this.deletePatch(accountId, versionId);
         await this.sql.run(
@@ -1069,11 +1250,7 @@ export class SyncDb {
           [accountId, versionId],
         );
       }
-      await this.sql.exec("COMMIT");
-    } catch (error) {
-      await this.sql.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return ids;
   }
 
@@ -1087,7 +1264,7 @@ export class SyncDb {
     return Math.max(base, max + 1);
   }
 
-  async putUploadGrant(accountId: string, fileId: string, bytes: number, kind: "server" | "r2", expiresAt: number, sha256 = ""): Promise<void> {
+  async putUploadGrant(accountId: string, fileId: string, bytes: number, kind: "server" | "inline" | "r2" | "r2-direct", expiresAt: number, sha256 = ""): Promise<void> {
     const existing = await this.sql.get<{ file_id: string }>(
       "SELECT file_id FROM upload_grants WHERE account_id = ? AND file_id = ?",
       [accountId, fileId],
@@ -1105,12 +1282,12 @@ export class SyncDb {
     );
   }
 
-  async getUploadGrant(accountId: string, fileId: string): Promise<{ bytes: number; kind: "server" | "r2"; expiresAt: number; sha256: string } | undefined> {
+  async getUploadGrant(accountId: string, fileId: string): Promise<{ bytes: number; kind: "server" | "inline" | "r2" | "r2-direct"; expiresAt: number; sha256: string } | undefined> {
     const row = await this.sql.get<{ bytes: number | string; kind: string; expires_at: number | string; sha256: string | null }>(
       "SELECT bytes, kind, expires_at, sha256 FROM upload_grants WHERE account_id = ? AND file_id = ?",
       [accountId, fileId],
     );
-    if (!row || (row.kind !== "server" && row.kind !== "r2")) return undefined;
+    if (!row || (row.kind !== "server" && row.kind !== "inline" && row.kind !== "r2" && row.kind !== "r2-direct")) return undefined;
     return { bytes: Number(row.bytes), kind: row.kind, expiresAt: Number(row.expires_at), sha256: row.sha256 ?? "" };
   }
 
@@ -1241,17 +1418,12 @@ export class SyncDb {
       rev: Number(row.rev) + 1,
       pathMac: "",
     };
-    await this.sql.exec("BEGIN");
-    try {
+    await this.transaction("restoreTrash", async () => {
       await this.insertObject(restored);
       await this.appendChange(restored, "upsert");
       await this.sql.run("DELETE FROM trash WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
       if (row.sha256) await this.setObjectHash(accountId, fileId, row.sha256);
-      await this.sql.exec("COMMIT");
-    } catch (error) {
-      await this.sql.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return restored;
   }
 
@@ -1478,6 +1650,12 @@ export async function openDatabase(config: AppConfig): Promise<SyncDb> {
     "ALTER TABLE vault_policies ADD COLUMN max_files BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE vault_policies ADD COLUMN max_bytes BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE upload_grants ADD COLUMN sha256 VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE pairing_codes ADD COLUMN display_code VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE pairing_codes ADD COLUMN label VARCHAR(120) NOT NULL DEFAULT ''",
+    "ALTER TABLE pairing_codes ADD COLUMN secret_hash VARCHAR(128) NOT NULL DEFAULT ''",
+    "ALTER TABLE pairing_codes ADD COLUMN secret_salt VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE pairing_codes ADD COLUMN created_at BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE pairing_codes ADD COLUMN last_used_at BIGINT NOT NULL DEFAULT 0",
   ]) {
     try {
       await database.exec(statement);
@@ -1485,6 +1663,7 @@ export async function openDatabase(config: AppConfig): Promise<SyncDb> {
       // The column is already present.
     }
   }
+  await database.run("DELETE FROM pairing_codes WHERE secret_hash IS NULL OR secret_hash = ''");
   await database.run(
     "UPDATE api_tokens SET expires_at = ? WHERE expires_at IS NULL OR expires_at = 0",
     [Date.now() + config.sessionTtlMs],
@@ -1533,8 +1712,14 @@ function schema(dialect: Queryable["dialect"]): string[] {
     )`,
     `CREATE TABLE IF NOT EXISTS pairing_codes (
       code VARCHAR(32) PRIMARY KEY,
+      display_code VARCHAR(64) NOT NULL DEFAULT '',
       account_id VARCHAR(64) NOT NULL,
-      expires_at BIGINT NOT NULL
+      label VARCHAR(120) NOT NULL DEFAULT '',
+      secret_hash VARCHAR(128) NOT NULL DEFAULT '',
+      secret_salt VARCHAR(64) NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL DEFAULT 0,
+      last_used_at BIGINT NOT NULL DEFAULT 0,
+      expires_at BIGINT NOT NULL DEFAULT 0
     )`,
     `CREATE TABLE IF NOT EXISTS credentials (
       account_id VARCHAR(64) PRIMARY KEY,
@@ -1683,6 +1868,15 @@ function schema(dialect: Queryable["dialect"]): string[] {
       file_id VARCHAR(64) NOT NULL,
       sha256 VARCHAR(64) NOT NULL,
       PRIMARY KEY (account_id, file_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS blob_cleanup (
+      account_id VARCHAR(64) NOT NULL,
+      kind VARCHAR(16) NOT NULL,
+      key_id VARCHAR(64) NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_at BIGINT NOT NULL,
+      last_error VARCHAR(512) NOT NULL DEFAULT '',
+      PRIMARY KEY (account_id, kind, key_id)
     )`,
   ];
 }

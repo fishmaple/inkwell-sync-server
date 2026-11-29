@@ -1,12 +1,19 @@
+import { setDefaultResultOrder } from "node:dns";
+import { setDefaultAutoSelectFamily } from "node:net";
 import { serve } from "@hono/node-server";
 import { loadOrCreateAdminKey } from "./admin-key";
 import { createApp, type AppMount } from "./app";
 import { loadConfig } from "./config";
 import { openDatabase } from "./db";
-import { sweepExpiredUploads, sweepTrash } from "./maintenance";
+import { sweepBlobCleanup, sweepExpiredUploads, sweepTrash } from "./maintenance";
 import { migrateBlobLayout } from "./migrate";
-import { hashPassword, randomPassword } from "./passwords";
 import { createBlobStore, prepareStorage } from "./storage";
+import { PERF_LOG_MS } from "./perf";
+
+// Some self-hosted hosts have no working IPv6. Racing IPv6 against IPv4 makes
+// outbound R2/OIDC calls time out, so prefer IPv4 and skip happy eyeballs.
+setDefaultResultOrder("ipv4first");
+setDefaultAutoSelectFamily(false);
 
 export async function startServer(options: { mount?: AppMount } = {}): Promise<void> {
   const config = await prepareStorage(loadConfig());
@@ -18,15 +25,8 @@ export async function startServer(options: { mount?: AppMount } = {}): Promise<v
   const app = createApp({ config, db }, options.mount);
 
   if (admin.created) console.log(`Admin key: ${admin.key}`);
-  if ((await db.countAccounts()) === 0 && (await db.countLogins()) === 0) {
-    const password = randomPassword();
-    const hashed = await hashPassword(password);
-    const account = await db.upsertAccount("login:owner", "owner");
-    await db.insertLogin("owner", account.id, hashed.hash, hashed.salt);
-    console.log("Initial login id: owner");
-    console.log(`Initial password: ${password}`);
-  }
-
+  console.log("Admin page: /admin (admin key from the startup log or ADMIN_KEY)");
+  console.log(`Perf logs: operations slower than ${PERF_LOG_MS}ms`);
   if (config.mode === "single") {
     const account = await db.ensureSingleAccount();
     console.log(`Single-account mode. Issued account ID: ${account.id}`);
@@ -50,6 +50,21 @@ export async function startServer(options: { mount?: AppMount } = {}): Promise<v
   sweep();
   const sweepTimer = setInterval(sweep, 10 * 60 * 1000);
   sweepTimer.unref?.();
+
+  let cleanupRunning = false;
+  const cleanup = () => {
+    if (cleanupRunning) return;
+    cleanupRunning = true;
+    void sweepBlobCleanup(db, blobs)
+      .then((deleted) => {
+        if (deleted > 0) console.log(`[cleanup] deleted ${deleted} object(s)`);
+      })
+      .catch((error) => console.error("Blob cleanup failed", error))
+      .finally(() => { cleanupRunning = false; });
+  };
+  cleanup();
+  const cleanupTimer = setInterval(cleanup, 10_000);
+  cleanupTimer.unref?.();
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {

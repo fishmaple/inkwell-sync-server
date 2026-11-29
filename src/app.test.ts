@@ -381,9 +381,30 @@ test("the home page links to install, and a remote vault can be marked encrypted
     assert.match(html, /favicon\.png/);
     assert.match(html, /同步情况/);
     assert.match(html, /obsidian\.md/);
+    const english = await app.request("http://127.0.0.1/", {
+      headers: { "accept-language": "en-US,en;q=0.9" },
+    });
+    assert.match(await english.text(), /Keep Obsidian/);
+    assert.match(english.headers.get("set-cookie") ?? "", /inkwell_lang=en/);
+    const englishNote = await app.request("http://127.0.0.1/notes/welcome", {
+      headers: { cookie: "inkwell_lang=en" },
+    });
+    assert.match(await englishNote.text(), /Welcome to Inkwell/);
+    const switched = await app.request("http://127.0.0.1/?lang=zh", {
+      headers: { cookie: "inkwell_lang=en" },
+    });
+    assert.match(await switched.text(), /把 Obsidian/);
     const install = await app.request("http://127.0.0.1/install");
     assert.equal(install.status, 200);
     assert.match(await install.text(), /install\.ps1/);
+    const noteList = await app.request("http://127.0.0.1/notes");
+    assert.equal(noteList.status, 200);
+    assert.match(await noteList.text(), /示例笔记/);
+    const noteDetail = await app.request("http://127.0.0.1/notes/welcome");
+    assert.equal(noteDetail.status, 200);
+    assert.match(await noteDetail.text(), /欢迎使用 Inkwell/);
+    const missingNote = await app.request("http://127.0.0.1/notes/not-a-demo-note");
+    assert.equal(missingNote.status, 404);
     const icon = await app.request("http://127.0.0.1/favicon.ico");
     assert.equal(icon.status, 200);
     assert.match(icon.headers.get("content-type") ?? "", /image\/png/);
@@ -398,8 +419,8 @@ test("the home page links to install, and a remote vault can be marked encrypted
     assert.doesNotMatch(sh, /urlretrieve/);
     const latest = await app.request("http://127.0.0.1/plugin/inkwell/latest");
     assert.equal(latest.status, 200);
-    assert.equal((await latest.text()).trim(), "0.3.10-beta");
-    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.3.10-beta/SHA256SUMS");
+    assert.equal((await latest.text()).trim(), "0.4.0-beta");
+    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.0-beta/SHA256SUMS");
     assert.equal(sums.status, 200);
     assert.match(await sums.text(), /[0-9a-f]{64}  main\.js/);
     const account = await app.request("http://127.0.0.1/install");
@@ -636,6 +657,7 @@ function testConfig(dir: string, extra: Partial<AppConfig> = {}): AppConfig {
     storage: { kind: "file" },
     sessionTtlMs: 30 * 24 * 60 * 60 * 1000,
     adminKey: "test-admin",
+    batchSize: 100,
     ...extra,
   };
 }

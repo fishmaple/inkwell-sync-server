@@ -57,6 +57,7 @@ export interface AppConfig {
   storage: StorageConfig;
   sessionTtlMs: number;
   adminKey: string;
+  batchSize: number;
 }
 
 const QINIU_UPLOAD: Record<string, string> = {
@@ -89,6 +90,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const requireEncryption = env.REQUIRE_ENCRYPTION
     ? env.REQUIRE_ENCRYPTION === "true"
     : mode === "central";
+  const batchRaw = Number(env.SYNC_BATCH_SIZE ?? "100");
+  const batchSize = Number.isSafeInteger(batchRaw) && batchRaw > 0 ? Math.min(200, batchRaw) : 100;
   return {
     port,
     dataDir,
@@ -102,6 +105,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     storage: resolveStorage(env),
     sessionTtlMs,
     adminKey: env.ADMIN_KEY?.trim() ?? "",
+    batchSize,
   };
 }
 

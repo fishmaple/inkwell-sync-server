@@ -28,6 +28,8 @@ export interface HistoryWriteOptions {
    */
   kind: VersionKind;
   patchCipher?: PayloadCipher;
+  /** Optional full ciphertext for the checkpoint body, sent by newer clients. */
+  checkpointCipher?: PayloadCipher;
 }
 
 const VERSION_ID = /^[0-9a-f]{64}$/;
@@ -59,8 +61,13 @@ export function parseHistoryOptions(value: unknown, encoding: Encoding, requireE
     manualLimit: parseManualLimit(body, body.manualLimit !== undefined || body.manual_limit !== undefined),
   };
   const kindRaw = body.historyKind !== undefined ? body.historyKind : body.history_kind;
-  if (kindRaw === undefined || syncTrigger !== "auto") return { syncTrigger, kind: "checkpoint", ...limits };
-  if (kindRaw === "checkpoint") return { syncTrigger, kind: "checkpoint", ...limits };
+  const checkpointRaw = (body as { checkpointCipher?: unknown; checkpoint_cipher?: unknown }).checkpointCipher
+    ?? (body as { checkpointCipher?: unknown; checkpoint_cipher?: unknown }).checkpoint_cipher;
+  const checkpointCipher = checkpointRaw === undefined
+    ? undefined
+    : parsePatchCipher(checkpointRaw, encoding, requireEncryption);
+  if (kindRaw === undefined || syncTrigger !== "auto") return { syncTrigger, kind: "checkpoint", checkpointCipher, ...limits };
+  if (kindRaw === "checkpoint") return { syncTrigger, kind: "checkpoint", checkpointCipher, ...limits };
   if (kindRaw !== "delta") throw new HttpError(400, "Invalid history kind");
   const patch = parsePatchCipher(body.patchCipher !== undefined ? body.patchCipher : body.patch_cipher, encoding, requireEncryption);
   return { syncTrigger, kind: "delta", patchCipher: patch, ...limits };
@@ -186,7 +193,15 @@ export function recordHistory(db: SyncDb, blobs: BlobStore, options: HistoryWrit
     if (canDelta && options.patchCipher) {
       return writeDelta(db, row, options.patchCipher, head, autoLimit);
     }
-    return writeCheckpointFromTip(db, blobs, row, options.syncTrigger, head?.versionId ?? "", autoLimit);
+    return writeCheckpointFromTip(
+      db,
+      blobs,
+      row,
+      options.syncTrigger,
+      head?.versionId ?? "",
+      autoLimit,
+      options.checkpointCipher ? JSON.stringify(options.checkpointCipher) : undefined,
+    );
   };
 }
 
@@ -244,12 +259,14 @@ export async function storeUploadedCheckpoint(
 }
 
 export async function forgetVersionBlobs(blobs: BlobStore, accountId: string, versionIds: string[]): Promise<void> {
-  for (const versionId of versionIds) {
-    try {
-      await blobs.deleteVersion(accountId, versionId);
-    } catch (error) {
-      console.error("Failed to delete a trimmed version blob", error);
-    }
+  for (let offset = 0; offset < versionIds.length; offset += 10) {
+    await Promise.all(versionIds.slice(offset, offset + 10).map(async (versionId) => {
+      try {
+        await blobs.deleteVersion(accountId, versionId);
+      } catch (error) {
+        console.error("Failed to delete a trimmed version blob", error);
+      }
+    }));
   }
 }
 
@@ -298,9 +315,10 @@ async function writeCheckpointFromTip(
   syncTrigger: SyncTrigger,
   baseVersionId: string,
   autoLimit: number,
+  checkpointBody?: string,
 ): Promise<HistoryWriteResult> {
   const versionId = bytesToHex(randomBytes(32));
-  const json = await blobs.get(row.accountId, row.fileId);
+  const json = checkpointBody ?? await blobs.get(row.accountId, row.fileId);
   await blobs.putVersion(row.accountId, versionId, json);
   await db.insertFileVersion({
     accountId: row.accountId,

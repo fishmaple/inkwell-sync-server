@@ -7,6 +7,8 @@ import { R2Client, resolveR2Credentials } from "./r2";
 
 export interface BlobStore {
   put(accountId: string, fileId: string, json: string): Promise<void>;
+  /** Store in the database when the backing store has one. */
+  putInline(accountId: string, fileId: string, json: string): Promise<void>;
   get(accountId: string, fileId: string): Promise<string>;
   delete(accountId: string, fileId: string): Promise<void>;
   putVersion(accountId: string, versionId: string, json: string): Promise<void>;
@@ -42,27 +44,27 @@ export class HybridBlobStore implements BlobStore {
     private readonly db: SyncDb,
     private readonly remote: BlobStore,
     private readonly inlineMaxBytes: number,
+    private readonly versionInlineMaxBytes = Math.max(inlineMaxBytes, 512 * 1024),
   ) {}
 
   async put(accountId: string, fileId: string, json: string): Promise<void> {
     if (storedBytes(json) < this.inlineMaxBytes) {
-      await this.db.putBlob(accountId, fileId, json);
-      await this.remote.delete(accountId, fileId);
+      await this.putInline(accountId, fileId, json);
       return;
     }
     await this.remote.put(accountId, fileId, json);
     await this.db.deleteBlob(accountId, fileId);
   }
 
+  async putInline(accountId: string, fileId: string, json: string): Promise<void> {
+    await this.db.putBlob(accountId, fileId, json);
+    await this.remote.delete(accountId, fileId);
+  }
+
   async get(accountId: string, fileId: string): Promise<string> {
     const inline = await this.db.getBlob(accountId, fileId);
-    if (inline !== undefined && storedBytes(inline) < this.inlineMaxBytes) return inline;
-    try {
-      return await this.remote.get(accountId, fileId);
-    } catch (error) {
-      if (inline !== undefined) return inline;
-      throw error;
-    }
+    if (inline !== undefined) return inline;
+    return this.remote.get(accountId, fileId);
   }
 
   async delete(accountId: string, fileId: string): Promise<void> {
@@ -71,9 +73,9 @@ export class HybridBlobStore implements BlobStore {
   }
 
   async putVersion(accountId: string, versionId: string, json: string): Promise<void> {
-    if (storedBytes(json) < this.inlineMaxBytes) {
+    if (storedBytes(json) < this.versionInlineMaxBytes) {
+      // Version IDs are random and single-use, so there is no stale remote copy.
       await this.db.putVersionBlob(accountId, versionId, json);
-      await this.remote.deleteVersion(accountId, versionId);
       return;
     }
     await this.remote.putVersion(accountId, versionId, json);
@@ -82,7 +84,7 @@ export class HybridBlobStore implements BlobStore {
 
   async getVersion(accountId: string, versionId: string): Promise<string> {
     const inline = await this.db.getVersionBlob(accountId, versionId);
-    if (inline !== undefined && storedBytes(inline) < this.inlineMaxBytes) return inline;
+    if (inline !== undefined && storedBytes(inline) < this.versionInlineMaxBytes) return inline;
     try {
       return await this.remote.getVersion(accountId, versionId);
     } catch (error) {
@@ -112,6 +114,10 @@ class FileBlobStore implements BlobStore {
     const path = this.path(accountId, fileId);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, json);
+  }
+
+  async putInline(accountId: string, fileId: string, json: string): Promise<void> {
+    await this.put(accountId, fileId, json);
   }
 
   async get(accountId: string, fileId: string): Promise<string> {
@@ -146,6 +152,10 @@ class DatabaseBlobStore implements BlobStore {
 
   async put(accountId: string, fileId: string, json: string): Promise<void> {
     await this.db.putBlob(accountId, fileId, json);
+  }
+
+  async putInline(accountId: string, fileId: string, json: string): Promise<void> {
+    await this.put(accountId, fileId, json);
   }
 
   async get(accountId: string, fileId: string): Promise<string> {
@@ -188,6 +198,10 @@ export class QiniuBlobStore implements BlobStore {
       const detail = await response.text();
       throw new Error(`Qiniu upload failed (${response.status}) ${detail}`.trim());
     }
+  }
+
+  async putInline(accountId: string, fileId: string, json: string): Promise<void> {
+    await this.put(accountId, fileId, json);
   }
 
   async get(accountId: string, fileId: string): Promise<string> {

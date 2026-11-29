@@ -27,3 +27,27 @@ export async function sweepTrash(db: SyncDb, blobs: BlobStore): Promise<number> 
   }
   return removed;
 }
+
+export async function sweepBlobCleanup(
+  db: SyncDb,
+  blobs: BlobStore,
+  limit = 100,
+): Promise<number> {
+  const rows = await db.listBlobCleanup(limit, Date.now());
+  let deleted = 0;
+  for (let offset = 0; offset < rows.length; offset += 10) {
+    await Promise.all(rows.slice(offset, offset + 10).map(async (row) => {
+      try {
+        if (row.kind === "version") await blobs.deleteVersion(row.accountId, row.keyId);
+        else await blobs.delete(row.accountId, row.keyId);
+        await db.completeBlobCleanup(row.accountId, row.kind, row.keyId);
+        deleted++;
+      } catch (error) {
+        const attempts = row.attempts + 1;
+        const nextAt = Date.now() + Math.min(3600_000, 10_000 * 2 ** Math.min(attempts, 8));
+        await db.retryBlobCleanup(row.accountId, row.kind, row.keyId, attempts, nextAt, error instanceof Error ? error.message : String(error));
+      }
+    }));
+  }
+  return deleted;
+}

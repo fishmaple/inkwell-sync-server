@@ -8,6 +8,7 @@ import { openDatabase } from "./db";
 import { migrateBlobLayout } from "./migrate";
 import { parseListObjects, parseObjectKey, presignR2Url } from "./r2";
 import { HybridBlobStore, type BlobStore } from "./storage";
+import { listTransferUrls } from "./urls";
 
 const account = "123e4567-e89b-12d3-a456-426614174000";
 const smallId = "a".repeat(64);
@@ -18,6 +19,10 @@ class MemoryStore implements BlobStore {
 
   async put(accountId: string, fileId: string, json: string): Promise<void> {
     this.objects.set(`${accountId}/${fileId}`, json);
+  }
+
+  async putInline(accountId: string, fileId: string, json: string): Promise<void> {
+    await this.put(accountId, fileId, json);
   }
 
   async get(accountId: string, fileId: string): Promise<string> {
@@ -59,6 +64,7 @@ function config(dir: string, storage: AppConfig["storage"]): AppConfig {
     storage,
     sessionTtlMs: 30 * 24 * 60 * 60 * 1000,
     adminKey: "test-admin",
+    batchSize: 100,
   };
 }
 
@@ -160,4 +166,50 @@ test("r2 list xml identifies vault objects", () => {
   assert.equal(parsed.truncated, false);
   assert.deepEqual(parseObjectKey(parsed.keys[0]?.key ?? ""), { accountId: account, fileId: smallId });
   assert.equal(parsed.keys[0]?.size, 12);
+});
+
+test("forced inline objects stay in the database above the normal threshold", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inkwell-"));
+  const config = { dataDir: dir } as AppConfig;
+  const db = await openDatabase({ ...config, database: { kind: "sqlite", path: join(dir, "sync.db") } } as AppConfig);
+  try {
+    const remote = new MemoryStore();
+    const store = new HybridBlobStore(db, remote, 128);
+    const body = JSON.stringify({ v: 0, raw: "x".repeat(2048) });
+    await store.putInline(account, largeId, body);
+    assert.equal(remote.objects.has(`${account}/${largeId}`), false);
+    assert.equal(await db.getBlob(account, largeId), body);
+    assert.equal(await store.get(account, largeId), body);
+  } finally {
+    await db.close();
+  }
+});
+
+test("an inline upload hint gets a server URL and an inline grant", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inkwell-"));
+  const config = {
+    dataDir: dir,
+    sessionSecret: "test-secret",
+    requireEncryption: false,
+    database: { kind: "sqlite", path: join(dir, "sync.db") },
+    storage: { kind: "r2", endpoint: "", bucket: "", accessKeyId: "", secretAccessKey: "", inlineMaxBytes: 128 },
+  } as unknown as AppConfig;
+  const db = await openDatabase(config);
+  try {
+    const listed = await listTransferUrls({
+      config,
+      db,
+      accountId: account,
+      vaultName: "配置库",
+      origin: "https://sync.example.com",
+      downloads: [],
+      uploads: [{ fileId: largeId, parentRev: null, bytes: 4096, sha256: "", inline: true }],
+    });
+    assert.equal(listed.uploads.length, 1);
+    assert.match(listed.uploads[0]?.url ?? "", /^https:\/\/sync\.example\.com\/api\/v1\/direct\//);
+    const grant = await db.getUploadGrant(account, largeId);
+    assert.equal(grant?.kind, "inline");
+  } finally {
+    await db.close();
+  }
 });

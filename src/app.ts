@@ -9,7 +9,6 @@ import {
   DEVICE_TTL_MS,
   MAX_BODY_BYTES,
   MAX_FILE_BYTES,
-  PAIRING_TTL_MS,
   PROTOCOL_VERSION,
   type Encoding,
   type ObjectPayload,
@@ -19,7 +18,10 @@ import {
 import type { AppConfig } from "./config";
 import { TipMovedError, type ObjectRow, type SyncDb } from "./db";
 import { HttpError } from "./http-error";
-import { accessPage, accountPage, adminPage, homePage, installPage, installPs1, installSh, loginPage, messagePage, obsidianReturnPage, pairPage, withFrontendNav, type FrontendNavItem } from "../web/pages";
+import { logSlow } from "./perf";
+import { accessPage, accountPage, adminPage, installPage, installPs1, installSh, loginPage, messagePage, obsidianReturnPage, pairPage, withFrontendNav, type FrontendNavItem } from "../web/pages";
+import { findDemoNote, homePage, noteNotFoundPage, notePage, notesPage } from "../web/site";
+import { resolveSiteLang, SITE_LANG_COOKIE, siteLangCookie, withSiteLang } from "../web/i18n";
 import { createBlobStore } from "./storage";
 import { acceptServerUpload, directRequestValid, discardUpload, finishUpload, listTransferUrls, listVersionDownloads, serverDownload, serverVersionDownload, versionRequestValid } from "./urls";
 import { assertVersionId, forgetVersionBlobs, historyResponse, parseCheckpointUpload, parseHistoryOptions, parseRetentionBody, recordHistory, retentionFor, storeUploadedCheckpoint, toVersionInfo } from "./versions";
@@ -33,7 +35,9 @@ const LOGIN_STATE = /^[A-Za-z0-9_-]{22,128}$/;
 const USERNAME = /^[^\u0000-\u001f\u007f]{2,64}$/;
 const VAULT_NAME = /^[^\u0000-\u001f\u007f\\/]{1,120}$/;
 const PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-const PAIRING_CODE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+/** A pairing login stays valid until the device logs out. */
+const PAIRING_TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const PAIRING_CODE = /^[A-Z0-9\u4e00-\u9fff]{4,32}$/;
 
 export { HttpError } from "./http-error";
 
@@ -56,9 +60,17 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   const pairingRedeems: number[] = [];
 
   app.use("*", async (c, next) => {
-    await withFrontendNav(mount?.nav ?? [], async () => {
-      await next();
+    const resolved = resolveSiteLang({
+      query: c.req.query("lang"),
+      cookie: readCookie(c.req.header("cookie"), SITE_LANG_COOKIE),
+      acceptLanguage: c.req.header("accept-language"),
     });
+    if (resolved.cache) {
+      c.header("Set-Cookie", siteLangCookie(resolved.lang, isSecure(c)), { append: true });
+    }
+    await withSiteLang(resolved.lang, () => withFrontendNav(mount?.nav ?? [], async () => {
+      await next();
+    }));
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
@@ -70,6 +82,16 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   app.get("/", (c) => {
     if (config.mode === "single") return c.redirect("/account");
     return c.html(homePage({ loggedIn: Boolean(sessionAccount(c)) }));
+  });
+
+  app.get("/notes", (c) => {
+    return c.html(notesPage({ loggedIn: Boolean(sessionAccount(c)) }));
+  });
+
+  app.get("/notes/:slug", (c) => {
+    const note = findDemoNote(c.req.param("slug"));
+    if (!note) return c.html(noteNotFoundPage(), 404);
+    return c.html(notePage(note, { loggedIn: Boolean(sessionAccount(c)) }));
   });
 
   app.get("/install", (c) => {
@@ -178,6 +200,42 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.redirect("/login");
   });
 
+  app.post("/auth/pair", async (c) => {
+    assertSameOrigin(c);
+    const form = await c.req.parseBody();
+    const returnTo = String(form.return ?? "");
+    const state = String(form.state ?? "");
+    const device = String(form.device ?? "");
+    const vault = String(form.vault ?? "");
+    if (tooMany(pairingRedeems, 30, 5 * 60 * 1000)) {
+      return c.html(loginPage({
+        oidc: Boolean(config.oidc),
+        devLogin: config.allowDevLogin,
+        device,
+        returnTo,
+        state,
+        vault,
+        error: "尝试次数过多，请稍后再试",
+      }), 429);
+    }
+    const code = normalizePairingCode(String(form.code ?? ""));
+    const secret = String(form.secret ?? "").trim();
+    const pairing = code ? await db.findPairingCode(code) : undefined;
+    if (!pairing || !secret || !(await verifyPassword(secret, pairing.secretSalt, pairing.secretHash))) {
+      return c.html(loginPage({
+        oidc: Boolean(config.oidc),
+        devLogin: config.allowDevLogin,
+        device,
+        returnTo,
+        state,
+        vault,
+        error: "配对码或登录密钥不正确",
+      }), 401);
+    }
+    await db.touchPairingCode(pairing.code, Date.now());
+    return finishLogin(c, pairing.accountId, handoffFrom(returnTo, state, device, vault));
+  });
+
   app.post("/auth/password", async (c) => {
     assertSameOrigin(c);
     const form = await c.req.parseBody();
@@ -192,8 +250,37 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   app.get("/admin", async (c) => {
-    if (!adminOpen(c)) return c.html(adminPage({ locked: true, badKey: c.req.query("error") === "key", accounts: [] }));
-    return c.html(adminPage({ accounts: await adminAccounts(), notice: c.req.query("notice") ?? "", created: createdLogin(c) }));
+    if (!adminOpen(c)) {
+      return c.html(adminPage({ locked: true, badKey: c.req.query("error") === "key", pairings: [] }));
+    }
+    return c.html(adminPage({
+      pairings: await pairingViews(),
+      notice: c.req.query("notice") ?? "",
+    }));
+  });
+
+  app.post("/admin/pairing/delete", async (c) => {
+    assertSameOrigin(c);
+    if (!adminOpen(c)) return c.redirect("/admin");
+    const form = await c.req.parseBody();
+    const code = normalizePairingCode(String(form.code ?? ""));
+    const pairing = code ? await db.findPairingCode(code) : undefined;
+    if (pairing) {
+      const removed = await db.deleteAccountData(pairing.accountId);
+      await db.enqueueBlobCleanup(pairing.accountId, "file", removed.fileIds);
+      await db.enqueueBlobCleanup(pairing.accountId, "version", removed.versionIds);
+    }
+    return c.redirect("/admin?notice=" + encodeURIComponent(pairing ? "配对码和账户数据已删除" : "配对码不存在"));
+  });
+
+  app.post("/admin/pairing/reset", async (c) => {
+    assertSameOrigin(c);
+    if (!adminOpen(c)) return c.redirect("/admin");
+    const form = await c.req.parseBody();
+    const issued = await resetPairingSecret(String(form.code ?? ""));
+    c.header("cache-control", "no-store");
+    c.header("Set-Cookie", pairingFlashCookie(issued, isSecure(c)));
+    return c.redirect("/pair");
   });
 
   app.post("/admin/login", async (c) => {
@@ -278,6 +365,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       return c.html(accountPage({
         displayName: account.displayName,
         accountId: account.id,
+        loginCode: (await db.findPairingCodeByAccount(account.id)) ?? "",
         vaults: await db.listVaultStats(account.id),
         recent: await db.listRecent(account.id, 20),
         notice: c.req.query("notice"),
@@ -292,6 +380,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.html(accountPage({
       displayName: account.displayName,
       accountId: account.id,
+      loginCode: (await db.findPairingCodeByAccount(account.id)) ?? "",
       vaults: await db.listVaultStats(account.id),
       recent: await db.listRecent(account.id, 20),
       notice: c.req.query("notice"),
@@ -308,15 +397,13 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   app.post("/pair", async (c) => {
     assertSameOrigin(c);
+    if (!adminOpen(c)) return c.redirect("/login");
     const form = await c.req.parseBody();
-    let accountId: string;
-    try {
-      accountId = await pairingAccount(c, String(form.accountId ?? ""));
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 401) return c.redirect("/login");
-      throw error;
-    }
-    const issued = await issuePairingCode(accountId);
+    const issued = await issuePairingCode(
+      String(form.label ?? "").trim().slice(0, 120),
+      String(form.code ?? ""),
+      String(form.secret ?? ""),
+    );
     c.header("cache-control", "no-store");
     c.header("Set-Cookie", pairingFlashCookie(issued, isSecure(c)));
     return c.redirect("/pair");
@@ -334,6 +421,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     requireEncryption: config.requireEncryption,
     oidc: Boolean(config.oidc),
     devLogin: config.allowDevLogin,
+    batchSize: config.batchSize,
   }));
 
   api.get("/bootstrap", async (c) => {
@@ -433,11 +521,8 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (!/^[0-9a-f-]{36}$/i.test(vaultId)) throw new HttpError(400, "Invalid vault id");
     const removed = await db.deleteVault(accountId, vaultId);
     if (!removed) throw new HttpError(404, "The remote vault does not exist");
-    for (const fileId of removed.fileIds) {
-      await blobs.delete(accountId, fileId);
-      await db.deleteObjectHash(accountId, fileId);
-    }
-    await forgetVersionBlobs(blobs, accountId, removed.versionIds);
+    await db.enqueueBlobCleanup(accountId, "file", removed.fileIds);
+    await db.enqueueBlobCleanup(accountId, "version", removed.versionIds);
     return c.json({ ok: true, deleted: removed.fileIds.length });
   });
 
@@ -466,23 +551,24 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const { accountId } = await requireToken(c);
     const body = parseJson(await readBody(c, 1024 * 1024)) as { vault?: unknown; downloads?: unknown; uploads?: unknown };
     const vaultName = await vaultNameFromQuery(accountId, typeof body.vault === "string" ? body.vault : undefined);
+    const started = Date.now();
+    const downloads = stringList(body.downloads);
+    const uploads = uploadList(body.uploads);
     const listed = await listTransferUrls({
       config,
       db,
       accountId,
       vaultName,
       origin: publicOrigin(c),
-      downloads: stringList(body.downloads),
-      uploads: uploadList(body.uploads),
+      downloads,
+      uploads,
     });
+    logSlow("list urls", Date.now() - started, { downloads: downloads.length, uploads: uploads.length });
     return c.json(listed);
   });
 
-  api.post("/objects/:fileId/commit", async (c) => {
-    const fileId = c.req.param("fileId");
-    if (!FILE_ID.test(fileId)) throw new HttpError(400, "Invalid file ID");
-    const { accountId } = await requireToken(c);
-    const commitBody = parseJson(await readBody(c));
+  async function commitObject(accountId: string, fileId: string, commitBody: unknown): Promise<{ status: number; body: unknown }> {
+    const commitStarted = Date.now();
     const payload = parseCommitPayload(commitBody, config.requireEncryption);
     const history = parseHistoryOptions(commitBody, payload.encoding, config.requireEncryption);
     const named = payload.vaultId ? await db.findVaultById(accountId, payload.vaultId) : undefined;
@@ -496,6 +582,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (grant.bytes !== payload.blobBytes) throw new HttpError(400, "Uploaded object size does not match");
     const room = await db.vaultRoom(accountId, vaultName, fileId, payload.size);
     if (room) throw new HttpError(413, room);
+    const revisionStarted = Date.now();
     const result = await db.putObjectRevision({
       accountId,
       fileId,
@@ -509,6 +596,12 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     }, payload.parentRev ?? null, async () => {
       await finishUpload(config, db, blobs, accountId, fileId, payload.encoding);
     }, payload.renamed === true, recordHistory(db, blobs, history));
+    logSlow("commit revision", Date.now() - revisionStarted, {
+      fileId: fileId.slice(0, 12),
+      grant: grant.kind,
+      status: result.status,
+      bytes: payload.blobBytes,
+    });
     try {
       await discardUpload(config, db, accountId, fileId);
     } catch {
@@ -516,26 +609,80 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     }
     if (result.status !== "conflict") await forgetVersionBlobs(blobs, accountId, result.history.droppedVersionIds);
     if (result.status === "conflict") {
+      logSlow("commit total", Date.now() - commitStarted, {
+        fileId: fileId.slice(0, 12),
+        grant: grant.kind,
+        status: "conflict",
+        bytes: payload.blobBytes,
+      });
       const deleted = result.reason === "deleted";
-      return c.json({
-        error: deleted
-          ? "The remote copy was deleted since this device last synced"
-          : "The remote copy changed since this device last synced",
-        reason: result.reason,
-        file: result.current ? toRemoteFile(result.current) : null,
-      }, 409);
+      return {
+        status: 409,
+        body: {
+          error: deleted
+            ? "The remote copy was deleted since this device last synced"
+            : "The remote copy changed since this device last synced",
+          reason: result.reason,
+          file: result.current ? toRemoteFile(result.current) : null,
+        },
+      };
     }
     await db.rememberVault(accountId, vaultName, payload.encoding === "e2ee");
-    return c.json({
-      ok: true,
-      rev: result.row.rev,
-      contentMac: result.row.contentMac,
-      mtime: result.row.mtime,
-      encoding: result.row.encoding,
-      size: result.row.size,
-      updatedAt: result.row.updatedAt,
-      ...historyResponse(result.history),
+    logSlow("commit total", Date.now() - commitStarted, {
+      fileId: fileId.slice(0, 12),
+      grant: grant.kind,
+      status: result.status,
+      bytes: payload.blobBytes,
     });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        rev: result.row.rev,
+        contentMac: result.row.contentMac,
+        mtime: result.row.mtime,
+        encoding: result.row.encoding,
+        size: result.row.size,
+        updatedAt: result.row.updatedAt,
+        ...historyResponse(result.history),
+      },
+    };
+  }
+
+  api.post("/objects/:fileId/commit", async (c) => {
+    const fileId = c.req.param("fileId");
+    if (!FILE_ID.test(fileId)) throw new HttpError(400, "Invalid file ID");
+    const { accountId } = await requireToken(c);
+    const result = await commitObject(accountId, fileId, parseJson(await readBody(c)));
+    return c.json(result.body as Record<string, unknown>, result.status as 200);
+  });
+
+  api.post("/objects/commit-batch", async (c) => {
+    const { accountId } = await requireToken(c);
+    const parsed = parseJson(await readBody(c)) as { commits?: unknown };
+    const items = Array.isArray(parsed.commits) ? parsed.commits : [];
+    if (items.length === 0) return c.json({ results: [] });
+    if (items.length > config.batchSize) {
+      throw new HttpError(413, `A commit batch can contain at most ${config.batchSize} items`);
+    }
+    const results: Array<{ fileId: string; status: number; body: unknown }> = [];
+    for (let offset = 0; offset < items.length; offset += 10) {
+      const part = await Promise.all(items.slice(offset, offset + 10).map(async (item) => {
+        const record = item && typeof item === "object" ? item as { fileId?: unknown; body?: unknown } : {};
+        const fileId = typeof record.fileId === "string" ? record.fileId : "";
+        if (!FILE_ID.test(fileId)) return { fileId, status: 400, body: { error: "Invalid file ID" } };
+        try {
+          const result = await commitObject(accountId, fileId, record.body);
+          return { fileId, ...result };
+        } catch (error) {
+          if (error instanceof HttpError) return { fileId, status: error.status, body: { error: error.message } };
+          console.error("Batch commit failed", error);
+          return { fileId, status: 500, body: { error: "Internal server error" } };
+        }
+      }));
+      results.push(...part);
+    }
+    return c.json({ results });
   });
 
   api.put("/direct/:accountId/:fileId", async (c) => {
@@ -691,33 +838,46 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   api.post("/pairing/create", async (c) => {
+    if (!adminOpen(c) && !(config.mode === "single" && hasAccess(c))) throw new HttpError(401, "Admin key required");
     const raw = await readBody(c, 8 * 1024);
-    const body = (raw.byteLength === 0 ? {} : parseJson(raw)) as { accountId?: unknown };
-    const requested = typeof body.accountId === "string" ? body.accountId : "";
-    const accountId = await pairingAccount(c, requested);
-    return c.json(await issuePairingCode(accountId));
+    const body = (raw.byteLength === 0 ? {} : parseJson(raw)) as {
+      label?: unknown;
+      code?: unknown;
+      secret?: unknown;
+    };
+    const label = typeof body.label === "string" ? body.label.trim().slice(0, 120) : "";
+    return c.json(await issuePairingCode(
+      label,
+      typeof body.code === "string" ? body.code : "",
+      typeof body.secret === "string" ? body.secret : "",
+    ));
   });
 
   api.post("/pairing/redeem", async (c) => {
     if (tooMany(pairingRedeems)) throw new HttpError(429, "Too many login attempts. Try again later.");
-    let presented = "";
+    let body: { code?: unknown; secret?: unknown } = {};
     try {
-      const body = parseJson(await readBody(c, 8 * 1024)) as { code?: unknown };
-      presented = typeof body.code === "string" ? body.code : "";
+      body = parseJson(await readBody(c, 8 * 1024)) as { code?: unknown; secret?: unknown };
     } catch (error) {
       if (error instanceof HttpError && error.status === 400) {
-        throw new HttpError(400, "The pairing code is invalid or expired");
+        throw new HttpError(401, "The pairing code or key is incorrect");
       }
       throw error;
     }
-    const normalized = normalizePairingCode(presented);
-    const accountId = normalized ? await db.takePairingCode(normalized) : undefined;
-    const account = accountId ? await db.findAccount(accountId) : undefined;
-    if (!account) throw new HttpError(400, "The pairing code is invalid or expired");
+    const normalized = normalizePairingCode(typeof body.code === "string" ? body.code : "");
+    const secret = typeof body.secret === "string" ? body.secret.trim() : "";
+    const pairing = normalized ? await db.findPairingCode(normalized) : undefined;
+    if (!pairing || !secret || !(await verifyPassword(secret, pairing.secretSalt, pairing.secretHash))) {
+      throw new HttpError(401, "The pairing code or key is incorrect");
+    }
+    const account = await db.findAccount(pairing.accountId);
+    if (!account) throw new HttpError(401, "The pairing code or key is incorrect");
+    await db.touchPairingCode(pairing.code, Date.now());
     return c.json({
       accountId: account.id,
       displayName: account.displayName,
-      apiToken: await db.issueToken(account.id, config.sessionTtlMs),
+      loginCode: pairing.displayCode,
+      apiToken: await db.issueToken(account.id, PAIRING_TOKEN_TTL_MS),
     });
   });
 
@@ -1071,7 +1231,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   function createdCookie(loginId: string, password: string, secure: boolean): string {
     const value = Buffer.from(JSON.stringify({ loginId, password })).toString("base64url");
-    const parts = [`sync_created=${value}`, "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=120"];
+    const parts = [`sync_created=${value}`, "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=300"];
     if (secure) parts.push("Secure");
     return parts.join("; ");
   }
@@ -1147,33 +1307,131 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return accountId;
   }
 
-  async function issuePairingCode(accountId: string): Promise<{ code: string; expiresAt: number; accountId: string }> {
-    const expiresAt = Date.now() + PAIRING_TTL_MS;
+  async function issuePairingCode(
+    label = "",
+    codeInput = "",
+    secretInput = "",
+  ): Promise<{
+    code: string;
+    secret: string;
+    accountId: string;
+    label: string;
+    createdAt: number;
+  }> {
+    const customCode = codeInput.trim() ? normalizePairingCode(codeInput) : undefined;
+    if (codeInput.trim() && !customCode) {
+      throw new HttpError(400, "配对码只能包含 -、英文、中文和数字，4 到 32 位");
+    }
+    if (customCode && await db.findPairingCode(customCode)) {
+      throw new HttpError(409, "This pairing code already exists");
+    }
+    const customSecret = secretInput.trim();
+    if (customSecret && customSecret.length < 16) {
+      throw new HttpError(400, "The login key must be at least 16 characters");
+    }
+    const secret = customSecret || bytesToBase64Url(randomBytes(18));
+    const hashed = await hashPassword(secret);
     for (let attempt = 0; attempt < 5; attempt++) {
-      const raw = randomPairingCode();
+      const raw = customCode ?? randomPairingCode();
+      const displayCode = customCode
+        ? codeInput.trim().toUpperCase().replace(/\s+/g, "")
+        : formatPairingCode(raw);
+      const createdAt = Date.now();
       try {
-        await db.replacePairingCode(accountId, raw, expiresAt);
-        return { code: formatPairingCode(raw), expiresAt, accountId };
+        const accountId = await pairingOwnerAccount(raw, label);
+        await db.createPairingCode({
+          code: raw,
+          displayCode,
+          accountId,
+          label,
+          secretHash: hashed.hash,
+          secretSalt: hashed.salt,
+          createdAt,
+        });
+        return { code: displayCode, secret, accountId, label, createdAt };
       } catch {
+        if (customCode) throw new HttpError(409, "This pairing code already exists");
         if (attempt === 4) throw new HttpError(500, "Could not create a pairing code");
       }
     }
     throw new HttpError(500, "Could not create a pairing code");
   }
 
-  function takePairingFlash(c: Context): { code: string; expiresAt: number; accountId: string } | undefined {
+  /** A pairing code owns one account. The first code adopts a pre-existing single account. */
+  async function pairingOwnerAccount(code: string, label: string): Promise<string> {
+    if (config.mode === "single") return (await db.ensureSingleAccount()).id;
+    const pairings = await db.listPairingCodes();
+    if (pairings.length === 0) {
+      const accounts = await db.listAccounts();
+      if (accounts.length === 1) return accounts[0].id;
+    }
+    return (await db.upsertAccount(`pairing:${code}`, label || code)).id;
+  }
+
+  async function resetPairingSecret(code: string): Promise<{
+    code: string;
+    secret: string;
+    accountId: string;
+    label: string;
+    createdAt: number;
+  }> {
+    const normalized = normalizePairingCode(code);
+    const existing = normalized ? await db.findPairingCode(normalized) : undefined;
+    if (!existing || !normalized) throw new HttpError(404, "The pairing code does not exist");
+    const secret = bytesToBase64Url(randomBytes(18));
+    const hashed = await hashPassword(secret);
+    await db.resetPairingSecret(normalized, hashed.hash, hashed.salt);
+    return {
+      code: existing.displayCode,
+      secret,
+      accountId: existing.accountId,
+      label: existing.label,
+      createdAt: Date.now(),
+    };
+  }
+
+  async function pairingViews(): Promise<Array<{
+    code: string;
+    label: string;
+    createdAt: number;
+    lastUsedAt: number;
+  }>> {
+    return (await db.listPairingCodes()).map((pairing) => ({
+      code: pairing.displayCode,
+      label: pairing.label,
+      createdAt: pairing.createdAt,
+      lastUsedAt: pairing.lastUsedAt,
+    }));
+  }
+
+  function takePairingFlash(c: Context): {
+    code: string;
+    secret: string;
+    accountId: string;
+    label: string;
+    createdAt: number;
+  } | undefined {
     const raw = readCookie(c.req.header("cookie"), "sync_pairing");
     if (!raw) return undefined;
     c.header("Set-Cookie", "sync_pairing=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
     try {
       const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as {
         code?: unknown;
-        expiresAt?: unknown;
+        secret?: unknown;
         accountId?: unknown;
+        label?: unknown;
+        createdAt?: unknown;
       };
-      if (typeof parsed.code !== "string" || typeof parsed.expiresAt !== "number" || typeof parsed.accountId !== "string") return undefined;
-      if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/.test(parsed.code)) return undefined;
-      return { code: parsed.code, expiresAt: parsed.expiresAt, accountId: parsed.accountId };
+      if (typeof parsed.code !== "string" || typeof parsed.secret !== "string" || typeof parsed.accountId !== "string") return undefined;
+      if (!normalizePairingCode(parsed.code)) return undefined;
+      if (parsed.secret.length < 16) return undefined;
+      return {
+        code: parsed.code,
+        secret: parsed.secret,
+        accountId: parsed.accountId,
+        label: typeof parsed.label === "string" ? parsed.label : "",
+        createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Date.now(),
+      };
     } catch {
       return undefined;
     }
@@ -1302,7 +1560,14 @@ function pluginChecksums(): string | undefined {
 
 function readPluginFile(name: string): string | undefined {
   const here = dirname(fileURLToPath(import.meta.url));
-  const dirs = [process.env.PLUGIN_DIR, join(process.cwd(), "plugin"), join(process.cwd(), "..", "client"), join(here, "..", "..", "client")];
+  const dirs = [
+    process.env.PLUGIN_DIR,
+    join(process.cwd(), "plugin"),
+    join(process.cwd(), "..", "client"),
+    join(process.cwd(), "..", "inkwell-obsidian-sync"),
+    join(here, "..", "..", "client"),
+    join(here, "..", "..", "inkwell-obsidian-sync"),
+  ];
   for (const dir of dirs) {
     if (!dir) continue;
     const path = join(dir, name);
@@ -1415,14 +1680,20 @@ function stringList(value: unknown): string[] {
   return value;
 }
 
-function uploadList(value: unknown): { fileId: string; parentRev: number | null; bytes: number; sha256: string }[] {
+function uploadList(value: unknown): { fileId: string; parentRev: number | null; bytes: number; sha256: string; inline: boolean }[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new HttpError(400, "Invalid URL list");
   return value.map((item) => {
     if (!item || typeof item !== "object") throw new HttpError(400, "Invalid URL list");
-    const record = item as { fileId?: unknown; bytes?: unknown; sha256?: unknown };
+    const record = item as { fileId?: unknown; bytes?: unknown; sha256?: unknown; inline?: unknown };
     if (typeof record.fileId !== "string" || typeof record.bytes !== "number") throw new HttpError(400, "Invalid URL list");
-    return { fileId: record.fileId, parentRev: parseParentRev(item), bytes: record.bytes, sha256: typeof record.sha256 === "string" ? record.sha256 : "" };
+    return {
+      fileId: record.fileId,
+      parentRev: parseParentRev(item),
+      bytes: record.bytes,
+      sha256: typeof record.sha256 === "string" ? record.sha256 : "",
+      inline: record.inline === true,
+    };
   });
 }
 
@@ -1554,24 +1825,24 @@ function tooMany(bucket: number[], limit = 100, windowMs = 10 * 60 * 1000): bool
 }
 
 function normalizePairingCode(input: string): string | undefined {
-  if (input.length > 32) return undefined;
+  if (input.length > 40) return undefined;
   const compact = input.replace(/[\s-]/g, "").toUpperCase();
   return PAIRING_CODE.test(compact) ? compact : undefined;
 }
 
 function formatPairingCode(raw: string): string {
-  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+  return raw.match(/.{1,4}/g)?.join("-") ?? raw;
 }
 
 function randomPairingCode(): string {
   let raw = "";
-  for (const byte of randomBytes(8)) raw += PAIRING_ALPHABET[byte % PAIRING_ALPHABET.length];
+  for (const byte of randomBytes(16)) raw += PAIRING_ALPHABET[byte % PAIRING_ALPHABET.length];
   return raw;
 }
 
-function pairingFlashCookie(payload: { code: string; expiresAt: number; accountId: string }, secure: boolean): string {
+function pairingFlashCookie(payload: { code: string; secret: string; accountId: string; label: string; createdAt: number }, secure: boolean): string {
   const value = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const parts = [`sync_pairing=${encodeURIComponent(value)}`, "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=120"];
+  const parts = [`sync_pairing=${encodeURIComponent(value)}`, "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=300"];
   if (secure) parts.push("Secure");
   return parts.join("; ");
 }

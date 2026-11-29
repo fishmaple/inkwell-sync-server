@@ -731,6 +731,7 @@ function testConfig(dir: string): AppConfig {
     storage: { kind: "file" },
     sessionTtlMs: 30 * 24 * 60 * 60 * 1000,
     adminKey: "test-admin",
+    batchSize: 100,
   };
 }
 
