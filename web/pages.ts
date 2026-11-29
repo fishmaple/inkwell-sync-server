@@ -215,7 +215,7 @@ function topNav(here: string): string {
   const item = (href: string, id: string, label: string) =>
     `<a href="${href}"${here === id ? ' class="is-here"' : ""}>${esc(label)}</a>`;
   const extra = (navStore.getStore() ?? []).map((link) => item(link.href, link.id, link.label)).join("");
-  return `<nav class="topnav">${item("/", "home", "首页")}${item("/notes", "notes", "示例笔记")}${item("/install", "install", "安装插件")}${item("/login", "login", "登录")}${item("/account", "account", "同步情况")}${item("/pair", "pair", "配对码")}${item("/admin", "admin", "管理")}${extra}<a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub</a><a href="https://obsidian.md/" target="_blank" rel="noopener">Obsidian 官网</a></nav>`;
+  return `<nav class="topnav">${item("/", "home", "首页")}${item("/notes", "notes", "示例笔记")}${item("/install", "install", "安装插件")}${item("/login", "login", "登录")}${item("/account", "account", "同步情况")}${item("/admin", "admin", "管理")}${extra}<a href="https://github.com/fishmaple/inkwell-sync-server" target="_blank" rel="noopener">GitHub ↗</a></nav>`;
 }
 
 export function loginPage(options: {
