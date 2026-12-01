@@ -724,8 +724,9 @@ export class SyncDb {
     renamed = false,
     recordVersion?: (row: ObjectRow) => Promise<HistoryWriteResult>,
   ): Promise<PutRevisionResult> {
+    let historyRow: ObjectRow | null = null;
     try {
-      return await this.transaction("putObjectRevision", async () => {
+      const result: PutRevisionResult = await this.transaction("putObjectRevision", async (): Promise<PutRevisionResult> => {
         const existing = await this.findObject(row.accountId, row.fileId);
         if (existing && existing.contentMac === row.contentMac && existing.encoding === row.encoding) {
           const samePath = existing.vaultName === row.vaultName
@@ -774,8 +775,8 @@ export class SyncDb {
             return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
           }
           await this.appendChange(moved, "upsert");
-          const history = recordVersion ? await recordVersion(moved) : noHistory();
-          return { status: "updated", row: moved, history };
+          if (recordVersion) historyRow = moved;
+          return { status: "updated", row: moved, history: noHistory() };
         }
         if (!existing) {
           if (parentRev !== null) {
@@ -785,8 +786,8 @@ export class SyncDb {
           await this.insertObject(created);
           await this.appendChange(created, "upsert");
           await writeBlob();
-          const history = recordVersion ? await recordVersion(created) : noHistory();
-          return { status: "created", row: created, history };
+          if (recordVersion) historyRow = created;
+          return { status: "created", row: created, history: noHistory() };
         }
         if (parentRev === null || parentRev !== existing.rev) {
           return { status: "conflict", reason: "parent_rev", current: existing };
@@ -816,9 +817,17 @@ export class SyncDb {
         }
         await this.appendChange(updated, "upsert");
         await writeBlob();
-        const history = recordVersion ? await recordVersion(updated) : noHistory();
-        return { status: "updated", row: updated, history };
+        if (recordVersion) historyRow = updated;
+        return { status: "updated", row: updated, history: noHistory() };
       });
+      if (recordVersion && historyRow && (result.status === "created" || result.status === "updated")) {
+        try {
+          result.history = await recordVersion(historyRow);
+        } catch (error) {
+          console.error("Failed to record file history", error);
+        }
+      }
+      return result;
     } catch (error) {
       if (isUniqueError(error)) {
         const current = await this.findObject(row.accountId, row.fileId);
