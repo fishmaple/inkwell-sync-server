@@ -143,6 +143,18 @@ export function layout(title: string, body: string, here = "", options: { wide?:
     .warn { color: var(--warn); font-size: 14px; }
     .id, pre.command { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 14px; word-break: break-all; white-space: pre-wrap; }
     pre.command { background: #15231e; color: #e8f5ef; border-radius: 14px; padding: 16px 18px; overflow: auto; }
+    pre.file-content {
+      background: #15231e;
+      color: #e8f5ef;
+      border-radius: 14px;
+      padding: 18px 20px;
+      overflow: auto;
+      max-height: 72vh;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font: 14px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .file-image { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
     .id { background: #f6f1e6; border-radius: 9px; padding: 3px 7px; display: inline-block; }
     .code {
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -378,7 +390,7 @@ export function accountPage(options: {
     ? `<tr><td colspan="5">还没有上传。先到<a class="inline" href="/install">安装插件</a>，登录后绑定仓库，才会开始同步。</td></tr>`
     : options.vaults.map((vault) => `
       <tr${options.focusId && vault.id === options.focusId ? ` id="vault-${esc(vault.id)}"` : ""}>
-        <td>${esc(vault.name || "未命名")}</td>
+        <td><a class="inline" href="/account/vault/${encodeURIComponent(vault.id)}">${esc(vault.name || "未命名")}</a></td>
         <td>${vault.files}</td>
         <td>${esc(formatBytes(vault.bytes))}</td>
         <td>${vault.encrypted ? "已加密" : "明文"}</td>
@@ -456,6 +468,107 @@ export function accountPage(options: {
         }
       };
     </script>
+  `, "account");
+}
+
+export function vaultFilesPage(options: {
+  vault: { id: string; name: string; files: number; bytes: number; lastSyncAt: number; encrypted: boolean };
+  files: Array<{ fileId: string; path: string; size: number; updatedAt: number }>;
+}): string {
+  const account = `<a class="button secondary" href="/account">${siteText("返回账户", "Back to account")}</a>`;
+  const name = options.vault.name || siteText("未命名仓库", "Untitled vault");
+  if (options.vault.encrypted) {
+    return layout(name, `
+      <p class="lead">${siteText(
+        "这个仓库启用了端到端加密。服务器只能统计文件数量，无法读取文件名或内容。",
+        "This vault uses end-to-end encryption. The server can only count files; it cannot read file names or contents.",
+      )}</p>
+      <div class="card">
+        <h2 style="margin-top:0">${siteText("已加密仓库", "Encrypted vault")}</h2>
+        <p>${siteText(
+          `${options.vault.files} 个文件，共 ${formatBytes(options.vault.bytes)}。`,
+          `${options.vault.files} files, ${formatBytes(options.vault.bytes)} in total.`,
+        )}</p>
+        <p class="muted">${siteText(
+          "文件名和正文都只以密文形式保存。请在 Obsidian 里用对应密钥查看。",
+          "File names and bodies are stored only as ciphertext. Open them in Obsidian with the matching key.",
+        )}</p>
+        <div class="row">${account}</div>
+      </div>
+    `, "account");
+  }
+  const rows = options.files.length === 0
+    ? `<tr><td colspan="3">${siteText("这个仓库还没有文件。", "This vault has no files yet.")}</td></tr>`
+    : options.files.map((file) => `
+      <tr data-file-row data-path="${esc(file.path.toLowerCase())}">
+        <td><a class="inline" href="/account/vault/${encodeURIComponent(options.vault.id)}/file/${encodeURIComponent(file.fileId)}">${esc(file.path)}</a></td>
+        <td>${esc(formatBytes(file.size))}</td>
+        <td>${esc(formatTime(file.updatedAt))}</td>
+      </tr>
+    `).join("");
+  return layout(name, `
+    <p class="lead">${siteText(
+      `明文仓库，共 ${options.vault.files} 个文件，${formatBytes(options.vault.bytes)}。`,
+      `Plain vault with ${options.vault.files} files, ${formatBytes(options.vault.bytes)} in total.`,
+    )}</p>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:flex-end">
+        <div>
+          <h2 style="margin:0">${siteText("文件列表", "Files")}</h2>
+          <p class="muted" style="margin:4px 0 0">${siteText("点击文件名查看内容。", "Select a file to view its contents.")}</p>
+        </div>
+        ${account}
+      </div>
+      <div style="margin-top:16px">
+        <label for="file-filter">${siteText("筛选", "Filter")}</label>
+        <input id="file-filter" type="search" placeholder="${siteText("输入文件名…", "Type a file name…")}" autocomplete="off">
+      </div>
+      <table style="margin-top:8px">
+        <thead><tr><th>${siteText("文件", "File")}</th><th>${siteText("大小", "Size")}</th><th>${siteText("更新时间", "Updated")}</th></tr></thead>
+        <tbody id="file-rows">${rows}</tbody>
+      </table>
+    </div>
+    <script>
+      const filter = document.getElementById("file-filter");
+      const rows = Array.from(document.querySelectorAll("[data-file-row]"));
+      filter.addEventListener("input", () => {
+        const query = filter.value.trim().toLowerCase();
+        for (const row of rows) {
+          row.style.display = !query || row.dataset.path.includes(query) ? "" : "none";
+        }
+      });
+    </script>
+  `, "account");
+}
+
+export function vaultFilePage(options: {
+  vault: { id: string; name: string };
+  file: { fileId: string; path: string; size: number; updatedAt: number };
+  content:
+    | { kind: "text"; text: string; truncated: boolean }
+    | { kind: "image"; mime: string; base64: string }
+    | { kind: "binary" };
+}): string {
+  const back = `<a class="button secondary" href="/account/vault/${encodeURIComponent(options.vault.id)}">${siteText("返回文件列表", "Back to files")}</a>`;
+  let body = "";
+  if (options.content.kind === "text") {
+    body = `<pre class="file-content">${esc(options.content.text)}</pre>`;
+    if (options.content.truncated) {
+      body += `<p class="warn">${siteText("文件较大，只显示前 1 MB。", "This file is large; only the first 1 MB is shown.")}</p>`;
+    }
+  } else if (options.content.kind === "image") {
+    body = `<img class="file-image" src="data:${options.content.mime};base64,${options.content.base64}" alt="${esc(options.file.path)}">`;
+  } else {
+    body = `<div class="card"><p>${siteText("这是二进制文件，网页暂不预览内容。", "This is a binary file and cannot be previewed here.")}</p></div>`;
+  }
+  return layout(options.file.path, `
+    <p class="muted">${esc(options.vault.name)} · ${esc(formatBytes(options.file.size))} · ${esc(formatTime(options.file.updatedAt))}</p>
+    <div class="row" style="margin-bottom:12px">${back}</div>
+    ${body}
+    <p class="muted">${siteText(
+      "内容以服务器收到的原文展示。加密仓库不会出现这个页面。",
+      "The content is shown exactly as stored on the server. Encrypted vaults never reach this page.",
+    )}</p>
   `, "account");
 }
 

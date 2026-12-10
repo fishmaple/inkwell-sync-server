@@ -77,6 +77,14 @@ test("logged-in users can see stats and upload without sending the key", async (
     assert.match(html, /另一库/);
     assert.match(html, /2 个库，2 篇笔记/);
 
+    const encryptedVault = (await db.listVaultStats(accountId)).find((item) => item.name === vault);
+    assert.ok(encryptedVault);
+    const encryptedPage = await app.request(`http://127.0.0.1/account/vault/${encryptedVault.id}`, { headers: { cookie } });
+    const encryptedHtml = await encryptedPage.text();
+    assert.equal(encryptedPage.status, 200);
+    assert.match(encryptedHtml, /已加密仓库/);
+    assert.doesNotMatch(encryptedHtml, /今天\.md/);
+
     const manifestRes = await authed(app, apiToken, "GET", `/api/v1/manifest?vault=${encodeURIComponent(vault)}`);
     assert.equal(manifestRes.status, 200);
     const manifest = await manifestRes.json() as Manifest;
@@ -244,6 +252,15 @@ test("single-account mode issues an account id and plaintext follows configurati
     const stored = await got.json() as { contentCipher: { v: 0; raw: string } };
     const restored = await openBytes(keys.encKey, stored.contentCipher, `body:${fileId}`);
     assert.equal(new TextDecoder().decode(restored), "明文笔记");
+
+    const [vault] = await db.listVaultStats(body.accountId);
+    assert.ok(vault);
+    const list = await app.request(`http://127.0.0.1/account/vault/${vault.id}`);
+    assert.equal(list.status, 200);
+    assert.match(await list.text(), /a\.md/);
+    const filePage = await app.request(`http://127.0.0.1/account/vault/${vault.id}/file/${fileId}`);
+    assert.equal(filePage.status, 200);
+    assert.match(await filePage.text(), /明文笔记/);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });
