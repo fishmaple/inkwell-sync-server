@@ -1,3 +1,4 @@
+import { countFiles, type FileCounts } from "../shared/src/counts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { siteLang, siteText } from "./i18n";
 
@@ -354,11 +355,19 @@ export function accessPage(error?: string): string {
   `, "login");
 }
 
+function fileBreakdown(counts: FileCounts): string {
+  const { folders, core, config, other } = counts;
+  return siteText(
+    `非空文件夹 ${folders} · 核心文件 ${core} · 配置文件 ${config} · 其他文件 ${other}`,
+    `Nonempty folders ${folders} · Core files ${core} · Config files ${config} · Other files ${other}`,
+  );
+}
+
 export function accountPage(options: {
   displayName: string;
   accountId: string;
   loginCode: string;
-  vaults: Array<{ id: string; name: string; files: number; bytes: number; lastSyncAt: number; encrypted?: boolean }>;
+  vaults: Array<{ id: string; name: string; files: number; bytes: number; lastSyncAt: number; encrypted?: boolean; counts?: FileCounts }>;
   recent: Array<{ vaultName: string; size: number; updatedAt: number; encoding: "e2ee" | "plain" }>;
   notice?: string;
   focusId?: string;
@@ -391,7 +400,7 @@ export function accountPage(options: {
     : options.vaults.map((vault) => `
       <tr${options.focusId && vault.id === options.focusId ? ` id="vault-${esc(vault.id)}"` : ""}>
         <td><a class="inline" href="/account/vault/${encodeURIComponent(vault.id)}">${esc(vault.name || "未命名")}</a></td>
-        <td>${vault.files}</td>
+        <td>${vault.files}${vault.counts ? `<div class="muted">${fileBreakdown(vault.counts)}</div>` : ""}</td>
         <td>${esc(formatBytes(vault.bytes))}</td>
         <td>${vault.encrypted ? "已加密" : "明文"}</td>
         <td>${esc(formatTime(vault.lastSyncAt))}</td>
@@ -421,10 +430,10 @@ export function accountPage(options: {
     </div>
     <div class="card">
       <h2 style="margin-top:0">上传情况</h2>
-      <p>${options.vaults.length} 个库，${totalFiles} 篇笔记，共 ${esc(formatBytes(totalBytes))}。</p>
+      <p>${options.vaults.length} 个库，${totalFiles} 个文件，共 ${esc(formatBytes(totalBytes))}。</p>
       <p class="muted">服务器只记录这个库是否加密，不保存密钥。未加密的库按明文存放。一旦某个库开启加密，就不能再改回明文。</p>
       <table>
-        <thead><tr><th>库</th><th>篇数</th><th>大小</th><th>加密</th><th>最近上传</th></tr></thead>
+        <thead><tr><th>库</th><th>文件总数及分类</th><th>大小</th><th>加密</th><th>最近上传</th></tr></thead>
         <tbody>${vaultRows}</tbody>
       </table>
       <h2>最近上传</h2>
@@ -511,6 +520,7 @@ export function vaultFilesPage(options: {
       `明文仓库，共 ${options.vault.files} 个文件，${formatBytes(options.vault.bytes)}。`,
       `Plain vault with ${options.vault.files} files, ${formatBytes(options.vault.bytes)} in total.`,
     )}</p>
+    ${options.files.length === options.vault.files ? `<p>${fileBreakdown(countFiles(options.files.map(file => file.path)))}</p>` : ""}
     <div class="card">
       <div class="row" style="justify-content:space-between;align-items:flex-end">
         <div>

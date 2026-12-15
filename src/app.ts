@@ -1,3 +1,4 @@
+import { countFiles } from "../shared/src/counts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -386,7 +387,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
         displayName: account.displayName,
         accountId: account.id,
         loginCode: (await db.findPairingCodeByAccount(account.id)) ?? "",
-        vaults: await db.listVaultStats(account.id),
+        vaults: await detailedVaults(db, account.id),
         recent: await db.listRecent(account.id, 20),
         notice: c.req.query("notice"),
         focusId: c.req.query("vault"),
@@ -401,7 +402,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       displayName: account.displayName,
       accountId: account.id,
       loginCode: (await db.findPairingCodeByAccount(account.id)) ?? "",
-      vaults: await db.listVaultStats(account.id),
+      vaults: await detailedVaults(db, account.id),
       recent: await db.listRecent(account.id, 20),
       notice: c.req.query("notice"),
       focusId: c.req.query("vault"),
@@ -576,7 +577,8 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   api.get("/vaults", async (c) => {
     const { accountId } = await requireToken(c);
-    const vaults = (await db.listVaultStats(accountId)).filter((vault) => vault.name);
+    const stats = c.req.query("counts") === "1" ? await detailedVaults(db, accountId) : await db.listVaultStats(accountId);
+    const vaults = stats.filter((vault) => vault.name);
     return c.json({ vaults });
   });
 
@@ -1760,7 +1762,28 @@ function plainBytes(value: string): Uint8Array {
   return new Uint8Array(Buffer.from(payload.raw, "base64"));
 }
 
-function plainPath(row: ObjectRow): string | null {
+async function detailedVaults(db: SyncDb, accountId: string) {
+  const vaults = await db.listVaultStats(accountId);
+  const paths = new Map<string, string[]>();
+  for (const vault of vaults) {
+    if (!vault.encrypted) paths.set(vault.name, []);
+  }
+  if (paths.size) {
+    for (const row of await db.listPlainPaths(accountId)) {
+      const group = paths.get(row.vault_name);
+      if (!group) continue;
+      const path = plainPath({ pathCipher: row.path_cipher });
+      if (path) group.push(path);
+    }
+  }
+  return vaults.map((vault) => {
+    const group = paths.get(vault.name);
+    // Omit incomplete breakdowns, including when uploads race the two reads.
+    return group && group.length === vault.files ? { ...vault, counts: countFiles(group) } : vault;
+  });
+}
+
+function plainPath(row: Pick<ObjectRow, "pathCipher">): string | null {
   try {
     return new TextDecoder().decode(plainBytes(row.pathCipher));
   } catch {

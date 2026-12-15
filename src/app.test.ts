@@ -75,7 +75,7 @@ test("logged-in users can see stats and upload without sending the key", async (
     const html = await stats.text();
     assert.match(html, /日记/);
     assert.match(html, /另一库/);
-    assert.match(html, /2 个库，2 篇笔记/);
+    assert.match(html, /2 个库，2 个文件/);
 
     const encryptedVault = (await db.listVaultStats(accountId)).find((item) => item.name === vault);
     assert.ok(encryptedVault);
@@ -345,6 +345,9 @@ test("a plaintext vault accepts uploads until encryption is locked, and logout r
 
     const put = await authed(app, apiToken, "PUT", `/api/v1/objects/${fileId}`, plain);
     assert.equal(put.status, 200, await put.text());
+    const stats = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
+    const data = await stats.json() as { vaults: Array<{ name: string; counts?: unknown }> };
+    assert.deepEqual(data.vaults.find(v => v.name === "新库")?.counts, { core: 1, config: 0, other: 0, folders: 0 });
     const emptyId = "ac".repeat(32);
     const emptyPut = await authed(app, apiToken, "PUT", `/api/v1/objects/${emptyId}`, {
       ...plain,
@@ -373,13 +376,14 @@ test("a plaintext vault accepts uploads until encryption is locked, and logout r
     const rejectedText = await rejected.text();
     assert.equal(rejected.status, 409, rejectedText);
 
-    const listed = await authed(app, apiToken, "GET", "/api/v1/vaults");
+    const listed = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
     const vaults = (await listed.json() as { vaults: Array<{ name: string; encrypted: boolean }> }).vaults;
     assert.equal(vaults.find((vault) => vault.name === "新库")?.encrypted, true);
 
+    assert.equal(Object.hasOwn(vaults.find(v => v.name === "新库")!, "counts"), false);
     const logout = await authed(app, apiToken, "POST", "/api/v1/logout");
     assert.equal(logout.status, 200);
-    const again = await authed(app, apiToken, "GET", "/api/v1/vaults");
+    const again = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
     assert.equal(again.status, 401);
   } finally {
     await db.close();

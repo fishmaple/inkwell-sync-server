@@ -590,6 +590,13 @@ export class SyncDb {
     return { changes: page.map(mapChange), cursor, more };
   }
 
+  async listPlainPaths(accountId: string) {
+    return this.sql.all<{ vault_name: string; path_cipher: string }>(
+      "SELECT vault_name, path_cipher FROM objects WHERE account_id = ? AND encoding = 'plain'",
+      [accountId],
+    );
+  }
+
   async listVaultStats(accountId: string): Promise<VaultStatRow[]> {
     const objectRows = await this.sql.all<{ name: string | null; files: number | string; bytes: number | string; last_sync: number | string; encrypted: number | string }>(`
       SELECT vault_name AS name, COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes, MAX(updated_at) AS last_sync,
