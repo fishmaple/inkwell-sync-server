@@ -7,6 +7,7 @@ import { bytesToBase64 } from "../shared/src/codec";
 import { contentMac, decryptBytes, deriveKeys, encryptBytes, fileIdForPath, openBytes } from "../shared/src/crypto";
 import type { ChangesResponse, ConflictBody, Envelope, Manifest, PutResult } from "../shared/src/protocol";
 import { createApp } from "./app";
+import { vaultFilesPage } from "../web/pages";
 import type { AppConfig } from "./config";
 import { openDatabase } from "./db";
 
@@ -75,7 +76,15 @@ test("logged-in users can see stats and upload without sending the key", async (
     const html = await stats.text();
     assert.match(html, /日记/);
     assert.match(html, /另一库/);
-    assert.match(html, /2 个库，2 篇笔记/);
+    assert.match(html, /2 个库，2 个文件/);
+
+    const encryptedVault = (await db.listVaultStats(accountId)).find((item) => item.name === vault);
+    assert.ok(encryptedVault);
+    const encryptedPage = await app.request(`http://127.0.0.1/account/vault/${encryptedVault.id}`, { headers: { cookie } });
+    const encryptedHtml = await encryptedPage.text();
+    assert.equal(encryptedPage.status, 200);
+    assert.match(encryptedHtml, /已加密仓库/);
+    assert.doesNotMatch(encryptedHtml, /今天\.md/);
 
     const manifestRes = await authed(app, apiToken, "GET", `/api/v1/manifest?vault=${encodeURIComponent(vault)}`);
     assert.equal(manifestRes.status, 200);
@@ -244,6 +253,15 @@ test("single-account mode issues an account id and plaintext follows configurati
     const stored = await got.json() as { contentCipher: { v: 0; raw: string } };
     const restored = await openBytes(keys.encKey, stored.contentCipher, `body:${fileId}`);
     assert.equal(new TextDecoder().decode(restored), "明文笔记");
+
+    const [vault] = await db.listVaultStats(body.accountId);
+    assert.ok(vault);
+    const list = await app.request(`http://127.0.0.1/account/vault/${vault.id}`);
+    assert.equal(list.status, 200);
+    assert.match(await list.text(), /a\.md/);
+    const filePage = await app.request(`http://127.0.0.1/account/vault/${vault.id}/file/${fileId}`);
+    assert.equal(filePage.status, 200);
+    assert.match(await filePage.text(), /明文笔记/);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -328,6 +346,9 @@ test("a plaintext vault accepts uploads until encryption is locked, and logout r
 
     const put = await authed(app, apiToken, "PUT", `/api/v1/objects/${fileId}`, plain);
     assert.equal(put.status, 200, await put.text());
+    const stats = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
+    const data = await stats.json() as { vaults: Array<{ name: string; counts?: unknown }> };
+    assert.deepEqual(data.vaults.find(v => v.name === "新库")?.counts, { core: 1, config: 0, folders: 0 });
     const emptyId = "ac".repeat(32);
     const emptyPut = await authed(app, apiToken, "PUT", `/api/v1/objects/${emptyId}`, {
       ...plain,
@@ -356,13 +377,14 @@ test("a plaintext vault accepts uploads until encryption is locked, and logout r
     const rejectedText = await rejected.text();
     assert.equal(rejected.status, 409, rejectedText);
 
-    const listed = await authed(app, apiToken, "GET", "/api/v1/vaults");
+    const listed = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
     const vaults = (await listed.json() as { vaults: Array<{ name: string; encrypted: boolean }> }).vaults;
     assert.equal(vaults.find((vault) => vault.name === "新库")?.encrypted, true);
 
+    assert.equal(Object.hasOwn(vaults.find(v => v.name === "新库")!, "counts"), false);
     const logout = await authed(app, apiToken, "POST", "/api/v1/logout");
     assert.equal(logout.status, 200);
-    const again = await authed(app, apiToken, "GET", "/api/v1/vaults");
+    const again = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
     assert.equal(again.status, 401);
   } finally {
     await db.close();
@@ -679,3 +701,15 @@ async function authed(
     body: bodyText || undefined,
   });
 }
+
+test("vault browser initially hides only root config files and preserves attachment links", () => {
+  const paths = ["n.md", "book.pdf", "images/图.png", ".obsidian-old/a.json", "docs/.obsidian/n.md", ".obsidian/app.json", ".OBSIDIAN\\plugins\\demo\\main.js"];
+  const files = paths.map((path, i) => ({ fileId: String(i), path, size: 1, updatedAt: 1 }));
+  const vault = { name: "test", id: "test", encrypted: false, files: files.length, bytes: files.length, lastSyncAt: 1 };
+  const html = vaultFilesPage({ vault, files });
+  const rows = html.match(/<tr data-file-row[^>]*>/g) ?? [];
+  assert.deepEqual(rows.map(row => row.includes(" hidden")), [false, false, false, false, false, true, true]);
+  assert.match(html, /显示配置文件 \(2\)/);
+  assert.match(html, /核心文件 5 · 配置文件 2/);
+  assert.doesNotMatch(vaultFilesPage({ vault: { ...vault, encrypted: true }, files }), /data-file-row|show-config|book\.pdf/);
+});

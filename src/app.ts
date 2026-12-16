@@ -1,3 +1,4 @@
+import { countFiles } from "../shared/src/counts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,10 +17,10 @@ import {
   type RemoteFile,
 } from "../shared/src/protocol";
 import type { AppConfig } from "./config";
-import { TipMovedError, type ObjectRow, type SyncDb } from "./db";
+import { TipMovedError, type Account, type ObjectRow, type SyncDb } from "./db";
 import { HttpError } from "./http-error";
 import { logSlow } from "./perf";
-import { accessPage, accountPage, adminPage, installPage, installPs1, installSh, loginPage, messagePage, obsidianReturnPage, pairPage, withFrontendNav, type FrontendNavItem } from "../web/pages";
+import { accessPage, accountPage, adminPage, installPage, installPs1, installSh, loginPage, messagePage, obsidianReturnPage, pairPage, vaultFilePage, vaultFilesPage, withFrontendNav, type FrontendNavItem } from "../web/pages";
 import { findDemoNote, homePage, noteNotFoundPage, notePage, notesPage } from "../web/site";
 import { resolveSiteLang, SITE_LANG_COOKIE, siteLangCookie, withSiteLang } from "../web/i18n";
 import { createBlobStore } from "./storage";
@@ -38,6 +39,26 @@ const PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 /** A pairing login stays valid until the device logs out. */
 const PAIRING_TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
 const PAIRING_CODE = /^[A-Z0-9\u4e00-\u9fff]{4,32}$/;
+const MAX_TEXT_PREVIEW = 1024 * 1024;
+const MAX_IMAGE_PREVIEW = 8 * 1024 * 1024;
+
+const TEXT_EXTENSIONS = new Set([
+  "md", "markdown", "txt", "text", "json", "jsonl", "canvas", "base", "csv", "tsv",
+  "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "js", "mjs", "cjs", "ts", "tsx",
+  "jsx", "css", "scss", "html", "htm", "xml", "svg", "py", "rb", "go", "rs", "java",
+  "c", "cpp", "h", "sh", "zsh", "fish", "sql",
+]);
+
+const IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  ico: "image/x-icon",
+};
 
 export { HttpError } from "./http-error";
 
@@ -366,7 +387,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
         displayName: account.displayName,
         accountId: account.id,
         loginCode: (await db.findPairingCodeByAccount(account.id)) ?? "",
-        vaults: await db.listVaultStats(account.id),
+        vaults: await detailedVaults(db, account.id),
         recent: await db.listRecent(account.id, 20),
         notice: c.req.query("notice"),
         focusId: c.req.query("vault"),
@@ -381,11 +402,69 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       displayName: account.displayName,
       accountId: account.id,
       loginCode: (await db.findPairingCodeByAccount(account.id)) ?? "",
-      vaults: await db.listVaultStats(account.id),
+      vaults: await detailedVaults(db, account.id),
       recent: await db.listRecent(account.id, 20),
       notice: c.req.query("notice"),
       focusId: c.req.query("vault"),
       mode: "central",
+    }));
+  });
+
+  const pageAccount = async (c: Context): Promise<Account | null> => {
+    if (config.mode === "single") return hasAccess(c) ? db.ensureSingleAccount() : null;
+    const accountId = sessionAccount(c);
+    return accountId ? (await db.findAccount(accountId)) ?? null : null;
+  };
+
+  app.get("/account/vault/:id", async (c) => {
+    const account = await pageAccount(c);
+    if (!account) return config.mode === "single" ? c.html(accessPage()) : c.redirect("/login");
+    const vault = (await db.listVaultStats(account.id)).find((item) => item.id === c.req.param("id"));
+    if (!vault) return c.html(messagePage("Vault not found", "This vault does not belong to the signed-in account."), 404);
+    if (vault.encrypted) return c.html(vaultFilesPage({ vault, files: [] }));
+    const files = (await db.listObjects(account.id, vault.name))
+      .flatMap((row) => {
+        const path = plainPath(row);
+        return path
+          ? [{ fileId: row.fileId, path, size: row.size, updatedAt: row.updatedAt }]
+          : [];
+      })
+      .sort((a, b) => a.path.localeCompare(b.path, "zh"));
+    return c.html(vaultFilesPage({ vault, files }));
+  });
+
+  app.get("/account/vault/:id/file/:fileId", async (c) => {
+    const account = await pageAccount(c);
+    if (!account) return config.mode === "single" ? c.html(accessPage()) : c.redirect("/login");
+    const vault = (await db.listVaultStats(account.id)).find((item) => item.id === c.req.param("id"));
+    if (!vault) return c.html(messagePage("Vault not found", "This vault does not belong to the signed-in account."), 404);
+    if (vault.encrypted) {
+      return c.html(messagePage("Encrypted vault", "This vault is end-to-end encrypted, so the server cannot read its files."), 403);
+    }
+    const fileId = c.req.param("fileId");
+    if (!FILE_ID.test(fileId)) return c.html(messagePage("File not found", "Invalid file ID."), 404);
+    const row = await db.findObject(account.id, fileId);
+    if (!row || row.vaultName !== vault.name || row.encoding !== "plain") {
+      return c.html(messagePage("File not found", "This file does not belong to the selected vault."), 404);
+    }
+    const path = plainPath(row);
+    if (!path) return c.html(messagePage("File not found", "The file name cannot be read."), 404);
+    let bytes: Uint8Array;
+    try {
+      bytes = plainBytes(await blobs.get(account.id, fileId));
+    } catch {
+      return c.html(messagePage("File not found", "The file body is missing from storage."), 404);
+    }
+    const kind = contentKind(path);
+    const content = kind === "text"
+      ? { kind, ...textPreview(bytes) } as const
+      : kind === "image" && bytes.byteLength <= MAX_IMAGE_PREVIEW
+        ? { kind, mime: IMAGE_MIME[fileExtension(path)] ?? "application/octet-stream", base64: Buffer.from(bytes).toString("base64") } as const
+        : { kind: "binary" } as const;
+    return c.html(vaultFilePage({
+      vault,
+      file: { fileId, path, size: row.size, updatedAt: row.updatedAt },
+      content,
     }));
   });
 
@@ -498,7 +577,8 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   api.get("/vaults", async (c) => {
     const { accountId } = await requireToken(c);
-    const vaults = (await db.listVaultStats(accountId)).filter((vault) => vault.name);
+    const stats = c.req.query("counts") === "1" ? await detailedVaults(db, accountId) : await db.listVaultStats(accountId);
+    const vaults = stats.filter((vault) => vault.name);
     return c.json({ vaults });
   });
 
@@ -1672,6 +1752,62 @@ function parseCipher(value: unknown, requireEncryption: boolean): PayloadCipher 
   }
   if (record.iv.length > 64 || record.ct.length > MAX_BODY_BYTES) throw new HttpError(413, "Ciphertext is too large");
   return { v: 1, iv: record.iv, ct: record.ct };
+}
+
+function plainBytes(value: string): Uint8Array {
+  const payload = JSON.parse(value) as PayloadCipher;
+  if (!payload || payload.v !== 0 || typeof payload.raw !== "string") {
+    throw new Error("The stored value is not plaintext");
+  }
+  return new Uint8Array(Buffer.from(payload.raw, "base64"));
+}
+
+async function detailedVaults(db: SyncDb, accountId: string) {
+  const vaults = await db.listVaultStats(accountId);
+  const paths = new Map<string, string[]>();
+  for (const vault of vaults) {
+    if (!vault.encrypted) paths.set(vault.name, []);
+  }
+  if (paths.size) {
+    for (const row of await db.listPlainPaths(accountId)) {
+      const group = paths.get(row.vault_name);
+      if (!group) continue;
+      const path = plainPath({ pathCipher: row.path_cipher });
+      if (path) group.push(path);
+    }
+  }
+  return vaults.map((vault) => {
+    const group = paths.get(vault.name);
+    // Omit incomplete breakdowns, including when uploads race the two reads.
+    return group && group.length === vault.files ? { ...vault, counts: countFiles(group) } : vault;
+  });
+}
+
+function plainPath(row: Pick<ObjectRow, "pathCipher">): string | null {
+  try {
+    return new TextDecoder().decode(plainBytes(row.pathCipher));
+  } catch {
+    return null;
+  }
+}
+
+function fileExtension(path: string): string {
+  const base = path.replaceAll("\\", "/").split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+}
+
+function contentKind(path: string): "text" | "image" | "binary" {
+  const ext = fileExtension(path);
+  if (IMAGE_MIME[ext]) return "image";
+  if (TEXT_EXTENSIONS.has(ext)) return "text";
+  return "binary";
+}
+
+function textPreview(bytes: Uint8Array): { text: string; truncated: boolean } {
+  const truncated = bytes.byteLength > MAX_TEXT_PREVIEW;
+  const slice = truncated ? bytes.subarray(0, MAX_TEXT_PREVIEW) : bytes;
+  return { text: new TextDecoder().decode(slice), truncated };
 }
 
 function stringList(value: unknown): string[] {
