@@ -7,6 +7,7 @@ import { bytesToBase64 } from "../shared/src/codec";
 import { contentMac, decryptBytes, deriveKeys, encryptBytes, fileIdForPath, openBytes } from "../shared/src/crypto";
 import type { ChangesResponse, ConflictBody, Envelope, Manifest, PutResult } from "../shared/src/protocol";
 import { createApp } from "./app";
+import { vaultFilesPage } from "../web/pages";
 import type { AppConfig } from "./config";
 import { openDatabase } from "./db";
 
@@ -347,7 +348,7 @@ test("a plaintext vault accepts uploads until encryption is locked, and logout r
     assert.equal(put.status, 200, await put.text());
     const stats = await authed(app, apiToken, "GET", "/api/v1/vaults?counts=1");
     const data = await stats.json() as { vaults: Array<{ name: string; counts?: unknown }> };
-    assert.deepEqual(data.vaults.find(v => v.name === "新库")?.counts, { core: 1, config: 0, other: 0, folders: 0 });
+    assert.deepEqual(data.vaults.find(v => v.name === "新库")?.counts, { core: 1, config: 0, folders: 0 });
     const emptyId = "ac".repeat(32);
     const emptyPut = await authed(app, apiToken, "PUT", `/api/v1/objects/${emptyId}`, {
       ...plain,
@@ -700,3 +701,15 @@ async function authed(
     body: bodyText || undefined,
   });
 }
+
+test("vault browser initially hides only root config files and preserves attachment links", () => {
+  const paths = ["n.md", "book.pdf", "images/图.png", ".obsidian-old/a.json", "docs/.obsidian/n.md", ".obsidian/app.json", ".OBSIDIAN\\plugins\\demo\\main.js"];
+  const files = paths.map((path, i) => ({ fileId: String(i), path, size: 1, updatedAt: 1 }));
+  const vault = { name: "test", id: "test", encrypted: false, files: files.length, bytes: files.length, lastSyncAt: 1 };
+  const html = vaultFilesPage({ vault, files });
+  const rows = html.match(/<tr data-file-row[^>]*>/g) ?? [];
+  assert.deepEqual(rows.map(row => row.includes(" hidden")), [false, false, false, false, false, true, true]);
+  assert.match(html, /显示配置文件 \(2\)/);
+  assert.match(html, /核心文件 5 · 配置文件 2/);
+  assert.doesNotMatch(vaultFilesPage({ vault: { ...vault, encrypted: true }, files }), /data-file-row|show-config|book\.pdf/);
+});

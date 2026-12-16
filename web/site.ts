@@ -51,7 +51,7 @@ const siteStyle = `<style>
   z-index: -1;
   left: -140px;
   top: 30px;
-  width: 560px;
+  width: min(560px, calc(100% + 140px));
   height: 560px;
   border-radius: 50%;
   background: radial-gradient(circle, rgba(193, 222, 201, .44), transparent 68%);
@@ -89,7 +89,7 @@ const siteStyle = `<style>
 .ink-hero-panel::before {
   content: "";
   position: absolute;
-  inset: 12% -6% -8% 8%;
+  inset: 12% 0 -8% 8%;
   border-radius: 30px;
   background: radial-gradient(circle at 50% 40%, rgba(24, 61, 48, .18), transparent 70%);
   filter: blur(26px);
@@ -119,7 +119,11 @@ const siteStyle = `<style>
 .ink-demo-dots i:first-child { background: #b26a54; }
 .ink-demo-dots i:nth-child(2) { background: #b69a58; }
 .ink-demo-dots i:last-child { background: #5fa57f; }
-.ink-demo-badge { margin-left: auto; padding: 3px 7px; border: 1px solid rgba(201,240,217,.2); border-radius: 99px; color: var(--ink-lime); font-size: 9px; }
+.ink-demo-controls { display: flex; align-items: center; gap: 8px; margin-left: auto; color: var(--ink-lime); white-space: nowrap; }
+.ink-demo-controls button { min-width: 32px; min-height: 32px; padding: 0; color: var(--ink-lime); background: #20382e; border: 1px solid #365345; border-radius: 8px; font-size: 17px; box-shadow: none; }
+.ink-demo-controls button:hover { background: #305140; box-shadow: none; }
+.ink-hero-demo button:focus-visible { outline: 2px solid var(--ink-lime); outline-offset: -2px; }
+.ink-note-pane:focus-visible { outline: 2px solid var(--ink-green); outline-offset: -3px; }
 .ink-hero-demo .ink-demo-body { display: grid; grid-template-columns: 224px minmax(0, 1fr); height: 560px; }
 .ink-demo-list {
   display: flex;
@@ -252,7 +256,12 @@ const siteStyle = `<style>
   .ink-hero { padding-top: 22px; }
   .ink-hero h1 { font-size: clamp(38px, 10.5vw, 58px); }
   .ink-hero-demo .ink-demo-body { grid-template-columns: 1fr; height: auto; }
-  .ink-demo-list { max-height: 190px; border-right: 0; border-bottom: 1px solid rgba(255,255,255,.08); }
+  .ink-demo-list { flex-direction: row; border-right: 0; scroll-snap-type: x proximity; }
+  .ink-demo-list .ink-note-item { flex: 0 0 auto; width: auto; max-width: 80%; scroll-snap-align: start; padding: 10px 12px; }
+  .ink-demo-list .ink-note-meta, .ink-demo-list .ink-note-excerpt, .ink-demo-dots { display: none; }
+  .ink-demo-bar { padding: 8px 10px; }
+  .ink-demo-controls button { min-height: 38px; min-width: 38px; }
+  .ink-hero-panel, .ink-demo-body > * { min-width: 0; }
   .ink-note-pane { max-height: 520px; }
   .ink-metrics { grid-template-columns: 1fr; }
   .ink-metric { padding: 17px 0; border-right: 0; border-bottom: 1px solid var(--ink-line); }
@@ -280,7 +289,7 @@ function notePane(note: DemoNote, openLabel: string): string {
 
 function noteList(notes: DemoNote[]): string {
   return notes.map((note, index) => `
-    <button type="button" class="ink-note-item${index === 0 ? " is-active" : ""}" data-note-slug="${esc(note.slug)}">
+    <button type="button" class="ink-note-item${index === 0 ? " is-active" : ""}" aria-controls="ink-note-pane" aria-pressed="${index === 0}" data-note-slug="${esc(note.slug)}">
       <span class="ink-note-meta">${esc(note.date)} · ${esc(note.read)}</span>
       <span class="ink-note-title">${esc(note.title)}</span>
       <span class="ink-note-excerpt">${esc(note.excerpt)}</span>
@@ -322,10 +331,14 @@ export function homePage(options: { loggedIn: boolean }): string {
       </div>
       <div class="ink-hero-panel">
         <div class="ink-demo ink-hero-demo">
-          <div class="ink-demo-bar"><span class="ink-demo-dots"><i></i><i></i><i></i></span><b>${siteText("示例库", "Demo vault")} / inkwell-notes</b><span class="ink-demo-badge">${siteText("内置演示", "Live demo")}</span></div>
+          <div class="ink-demo-bar"><span class="ink-demo-dots"><i></i><i></i><i></i></span><b>${siteText("示例库", "Demo vault")} / inkwell-notes</b><div class="ink-demo-controls">
+            <button type="button" id="ink-prev" aria-label="${siteText("上一篇笔记", "Previous note")}">←</button>
+            <span id="ink-position" aria-live="polite">1 / ${notes.length}</span>
+            <button type="button" id="ink-next" aria-label="${siteText("下一篇笔记", "Next note")}">→</button>
+          </div></div>
           <div class="ink-demo-body">
             <aside class="ink-demo-list" aria-label="${siteText("示例笔记列表", "Demo note list")}">${noteList(notes)}</aside>
-            <article class="ink-note-pane" id="ink-note-pane">${notePane(initial, openLabel)}</article>
+            <article class="ink-note-pane" id="ink-note-pane" tabindex="0">${notePane(initial, openLabel)}</article>
           </div>
         </div>
         <div class="ink-demo-foot"><span>${siteText("示例内容 · 不读取服务器真实笔记", "Demo content · no real vault data")}</span><a href="/notes">${siteText("全部示例笔记", "All demo notes")} ↗</a></div>
@@ -395,17 +408,44 @@ export function homePage(options: { loggedIn: boolean }): string {
           "<h2>" + escapeHtml(note.title) + "</h2>" +
           '<div class="ink-note-prose">' + note.html + "</div>" +
           '<a class="ink-note-more" href="/notes/' + encodeURIComponent(note.slug) + '">' + escapeHtml(openLabel) + ' <span>↗</span></a>';
-        buttons.forEach(function (button) {
-          button.classList.toggle("is-active", button.dataset.noteSlug === slug);
+        pane.scrollTop = 0;
+        const index = notes.indexOf(note);
+        document.getElementById("ink-position").textContent = (index + 1) + " / " + notes.length;
+        buttons.forEach(function (button, i) {
+          button.classList.toggle("is-active", i === index);
+          button.setAttribute("aria-pressed", String(i === index));
         });
-        if (updateUrl) history.replaceState(null, "", "#" + note.slug);
-        if (window.matchMedia("(max-width: 760px)").matches) pane.scrollIntoView({ behavior: "smooth", block: "start" });
+        const active = buttons[index];
+        const list = active.parentElement;
+        const item = active.getBoundingClientRect();
+        const box = list.getBoundingClientRect();
+        if (item.left < box.left || item.right > box.right) list.scrollLeft += item.left - box.left - 8;
+        if (item.top < box.top || item.bottom > box.bottom) list.scrollTop += item.top - box.top - 8;
+        if (updateUrl && location.hash !== "#" + slug) history.pushState(null, "", "#" + slug);
       }
+      function step(delta, focus) {
+        const current = buttons.findIndex(button => button.classList.contains("is-active"));
+        const next = buttons[(current + delta + buttons.length) % buttons.length];
+        render(next.dataset.noteSlug, true);
+        if (focus) next.focus({ preventScroll: true });
+      }
+      document.getElementById("ink-prev").onclick = () => step(-1, false);
+      document.getElementById("ink-next").onclick = () => step(1, false);
       buttons.forEach(function (button) {
         button.addEventListener("click", function () { render(button.dataset.noteSlug, true); });
+        button.addEventListener("keydown", function (event) {
+          if (event.altKey || event.metaKey || event.ctrlKey) return;
+          const delta = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+          if (!delta) return;
+          event.preventDefault();
+          step(delta, true);
+        });
       });
-      var hash = location.hash.replace(/^#/, "");
-      if (hash && notes.some(function (note) { return note.slug === hash; })) render(hash, false);
+      function readHash() {
+        render(location.hash.slice(1) || notes[0].slug, false);
+      }
+      window.addEventListener("hashchange", readHash);
+      if (location.hash) readHash();
     })();
   </script>`;
   return layout(siteText("Inkwell · 自己的笔记，自己的服务器", "Inkwell · your notes, your server"), body, "home", { wide: true, hideTitle: true });

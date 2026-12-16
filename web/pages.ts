@@ -1,4 +1,4 @@
-import { countFiles, type FileCounts } from "../shared/src/counts";
+import { countFiles, isConfigFile, type FileCounts } from "../shared/src/counts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { siteLang, siteText } from "./i18n";
 
@@ -356,10 +356,10 @@ export function accessPage(error?: string): string {
 }
 
 function fileBreakdown(counts: FileCounts): string {
-  const { folders, core, config, other } = counts;
+  const { folders, core, config } = counts;
   return siteText(
-    `非空文件夹 ${folders} · 核心文件 ${core} · 配置文件 ${config} · 其他文件 ${other}`,
-    `Nonempty folders ${folders} · Core files ${core} · Config files ${config} · Other files ${other}`,
+    `文件夹 ${folders} · 核心文件 ${core} · 配置文件 ${config}`,
+    `Folders ${folders} · Core files ${core} · Config files ${config}`,
   );
 }
 
@@ -506,10 +506,9 @@ export function vaultFilesPage(options: {
       </div>
     `, "account");
   }
-  const rows = options.files.length === 0
-    ? `<tr><td colspan="3">${siteText("这个仓库还没有文件。", "This vault has no files yet.")}</td></tr>`
-    : options.files.map((file) => `
-      <tr data-file-row data-path="${esc(file.path.toLowerCase())}">
+  const counts = countFiles(options.files.map(file => file.path));
+  const rows = options.files.map((file) => `
+      <tr data-file-row data-path="${esc(file.path.toLowerCase())}"${isConfigFile(file.path) ? " data-config hidden" : ""}>
         <td><a class="inline" href="/account/vault/${encodeURIComponent(options.vault.id)}/file/${encodeURIComponent(file.fileId)}">${esc(file.path)}</a></td>
         <td>${esc(formatBytes(file.size))}</td>
         <td>${esc(formatTime(file.updatedAt))}</td>
@@ -520,7 +519,7 @@ export function vaultFilesPage(options: {
       `明文仓库，共 ${options.vault.files} 个文件，${formatBytes(options.vault.bytes)}。`,
       `Plain vault with ${options.vault.files} files, ${formatBytes(options.vault.bytes)} in total.`,
     )}</p>
-    ${options.files.length === options.vault.files ? `<p>${fileBreakdown(countFiles(options.files.map(file => file.path)))}</p>` : ""}
+    ${options.files.length === options.vault.files ? `<p>${fileBreakdown(counts)}</p>` : ""}
     <div class="card">
       <div class="row" style="justify-content:space-between;align-items:flex-end">
         <div>
@@ -529,24 +528,60 @@ export function vaultFilesPage(options: {
         </div>
         ${account}
       </div>
-      <div style="margin-top:16px">
-        <label for="file-filter">${siteText("筛选", "Filter")}</label>
-        <input id="file-filter" type="search" placeholder="${siteText("输入文件名…", "Type a file name…")}" autocomplete="off">
+      <style>
+        .file-tools { margin: 20px 0 10px; gap: 14px; }
+        #file-filter { flex: 1 1 230px; min-width: 0; }
+        .file-toggle:not([hidden]) { display: flex; align-items: center; gap: 7px; cursor: pointer; margin: 0; color: var(--ink); }
+        .file-toggle input { margin: 0; width: 17px; height: 17px; accent-color: var(--accent); }
+        .file-table td:first-child { overflow-wrap: anywhere; }
+        .file-table td:not(:first-child), .file-table th { white-space: nowrap; }
+        .file-table td:not(:first-child) { width: 1%; font-size: 13px; color: var(--muted); }
+        #file-empty { padding: 32px 10px; text-align: center; }
+        @media(max-width: 620px) {
+          .file-table thead { display: none; }
+          .file-table tr:not([hidden]) { display: grid; grid-template-columns: auto 1fr; padding: 12px 0; border-bottom: 1px solid var(--line); }
+          .file-table td { border: 0; padding: 3px 10px 3px 0; }
+          .file-table td:first-child { grid-column: 1/-1; }
+        }
+      </style>
+      <div class="row file-tools">
+        <input id="file-filter" type="search" aria-label="${siteText("搜索文件", "Search files")}" placeholder="${siteText("搜索文件名或路径", "Search by name or path")}" autocomplete="off">
+        <label class="file-toggle"${counts.config ? "" : " hidden"}><input id="show-config" type="checkbox" autocomplete="off">${siteText("显示配置文件", "Show config files")} (${counts.config})</label>
       </div>
-      <table style="margin-top:8px">
+      <div class="muted" role="status" id="file-count"></div>
+      <table class="file-table">
         <thead><tr><th>${siteText("文件", "File")}</th><th>${siteText("大小", "Size")}</th><th>${siteText("更新时间", "Updated")}</th></tr></thead>
         <tbody id="file-rows">${rows}</tbody>
       </table>
+      <div class="muted" id="file-empty" hidden></div>
     </div>
     <script>
       const filter = document.getElementById("file-filter");
+      const toggle = document.getElementById("show-config");
       const rows = Array.from(document.querySelectorAll("[data-file-row]"));
-      filter.addEventListener("input", () => {
+      const empty = document.getElementById("file-empty");
+      const counter = document.getElementById("file-count");
+      function updateFiles() {
         const query = filter.value.trim().toLowerCase();
+        let shown = 0, hiddenMatches = 0;
         for (const row of rows) {
-          row.style.display = !query || row.dataset.path.includes(query) ? "" : "none";
+          const matches = row.dataset.path.includes(query);
+          const excluded = !toggle.checked && row.hasAttribute("data-config");
+          if (matches && excluded) hiddenMatches++;
+          const visible = matches && !excluded;
+          if (visible) shown++;
+          if (row.hidden === visible) row.hidden = !visible;
         }
-      });
+        counter.textContent = "${siteText("显示 ", "Showing ")}" + shown + " / " + rows.length;
+        empty.hidden = shown > 0;
+        if (!shown) empty.textContent = !rows.length ? "${siteText("这个仓库还没有文件。", "This vault has no files yet.")}"
+          : hiddenMatches ? "${siteText("仅有配置文件符合条件，勾选「显示配置文件」即可查看。", "Only config files match. Select Show config files to see them.")}"
+          : "${siteText("没有匹配的文件，请换个关键词。", "No matching files. Try another search.")}";
+      }
+      filter.addEventListener("input", updateFiles);
+      toggle.addEventListener("change", updateFiles);
+      window.addEventListener("pageshow", updateFiles);
+      updateFiles();
     </script>
   `, "account");
 }
