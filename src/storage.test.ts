@@ -3,10 +3,10 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { AppConfig } from "./config";
+import { DEFAULT_INLINE_BLOB_BYTES, type AppConfig } from "./config";
 import { openDatabase } from "./db";
 import { migrateBlobLayout } from "./migrate";
-import { parseListObjects, parseObjectKey, presignR2Url } from "./r2";
+import { R2Client, parseListObjects, parseObjectKey, presignR2Url } from "./r2";
 import { HybridBlobStore, type BlobStore } from "./storage";
 import { listTransferUrls } from "./urls";
 
@@ -68,13 +68,13 @@ function config(dir: string, storage: AppConfig["storage"]): AppConfig {
   };
 }
 
-test("objects under 128 bytes stay in sqlite and larger ones go to the remote", async () => {
+test("default hybrid storage keeps 10239 bytes in SQLite and routes 10240 to R2", async () => {
   const dir = mkdtempSync(join(tmpdir(), "inkwell-hybrid-"));
   const db = await openDatabase(config(dir, { kind: "file" }));
   const remote = new MemoryStore();
-  const store = new HybridBlobStore(db, remote, 128);
-  const small = "s".repeat(127);
-  const large = "l".repeat(128);
+  const store = new HybridBlobStore(db, remote, DEFAULT_INLINE_BLOB_BYTES);
+  const small = "s".repeat(10239);
+  const large = "l".repeat(10240);
   await store.put(account, smallId, small);
   await store.put(account, largeId, large);
   assert.equal(await db.getBlob(account, smallId), small);
@@ -209,6 +209,37 @@ test("an inline upload hint gets a server URL and an inline grant", async () => 
     assert.match(listed.uploads[0]?.url ?? "", /^https:\/\/sync\.example\.com\/api\/v1\/direct\//);
     const grant = await db.getUploadGrant(account, largeId);
     assert.equal(grant?.kind, "inline");
+  } finally {
+    await db.close();
+  }
+});
+
+test("raising the R2 threshold migrates only smaller bodies once and matches upload grants", async (t) => {
+  t.mock.method(R2Client.prototype, "deleteStaging", async () => {});
+  const dir = mkdtempSync(join(tmpdir(), "inkwell-threshold-"));
+  const cfg = config(dir, {
+    kind: "r2", endpoint: "https://example.r2.cloudflarestorage.com", bucket: "test",
+    inlineMaxBytes: DEFAULT_INLINE_BLOB_BYTES, accessKeyId: "id", secretAccessKey: "secret", apiToken: "",
+  });
+  const db = await openDatabase(cfg);
+  try {
+    const objects = [{ fileId: smallId, size: 10239 }, { fileId: largeId, size: 10240 }];
+    const remote = Object.assign(new MemoryStore(), {
+      list: async () => objects.map(item => ({ ...item, accountId: account })),
+    });
+    for (const item of objects) await remote.put(account, item.fileId, "x".repeat(item.size));
+    writeFileSync(join(dir, "blob-layout.json"), JSON.stringify({ kind: "r2", inlineMaxBytes: 128 }));
+    assert.equal(await migrateBlobLayout(cfg, db, remote), 1);
+    assert.equal(await db.getBlob(account, smallId), "x".repeat(10239));
+    assert.equal(remote.objects.has(`${account}/${smallId}`), false);
+    assert.equal(await remote.get(account, largeId), "x".repeat(10240));
+    assert.equal(await migrateBlobLayout(cfg, db, remote), 0);
+    await listTransferUrls({
+      config: cfg, db, accountId: account, vaultName: "test", origin: "https://sync.example.com",
+      downloads: [], uploads: objects.map(item => ({ fileId: item.fileId, parentRev: null, bytes: item.size })),
+    });
+    assert.equal((await db.getUploadGrant(account, smallId))?.kind, "server");
+    assert.equal((await db.getUploadGrant(account, largeId))?.kind, "r2-direct");
   } finally {
     await db.close();
   }

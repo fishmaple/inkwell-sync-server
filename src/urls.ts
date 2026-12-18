@@ -27,6 +27,7 @@ export async function listTransferUrls(input: {
   accountId: string;
   vaultName: string;
   origin: string;
+  cumulative?: boolean;
   downloads: string[];
   uploads: { fileId: string; parentRev: number | null; bytes: number; sha256?: string; inline?: boolean }[];
   now?: number;
@@ -46,7 +47,10 @@ export async function listTransferUrls(input: {
     }
     const link = await downloadLink(input.config, input.db, input.accountId, fileId, input.origin, now);
     const sha256 = await input.db.getObjectHash(input.accountId, fileId);
+    const liveDelta = await input.db.liveDelta(input.accountId, fileId);
+    if (liveDelta && !input.cumulative) throw new HttpError(426, "Update Inkwell to read cumulative deltas");
     downloads.push({
+      liveDelta,
       ...link,
       pathCipher: JSON.parse(row.pathCipher) as PayloadCipher,
       contentMac: row.contentMac,
@@ -205,9 +209,11 @@ export async function finishUpload(
   fileId: string,
   encoding: Encoding,
   now = Date.now(),
+  expectedHash?: string,
 ): Promise<void> {
   const started = Date.now();
   const grant = await freshGrant(db, accountId, fileId, now);
+  if (expectedHash && grant.sha256 !== expectedHash) throw new HttpError(409, "Upload grant changed");
   if (grant.kind === "server" || grant.kind === "inline") {
     const body = await db.getUploadBody(accountId, fileId);
     if (body === undefined) throw new HttpError(400, "The upload has not arrived");

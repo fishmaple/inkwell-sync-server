@@ -1,3 +1,6 @@
+import { validatePatch } from "../shared/src/patch";
+import { HttpError } from "./http-error";
+import type { LiveDelta, SyncPolicy, DeltaHead } from "../shared/src/protocol";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logSlow } from "./perf";
 import { createHash } from "node:crypto";
@@ -465,6 +468,7 @@ export class SyncDb {
     const versionIds = versions.map((row) => row.version_id);
     await this.transaction("deleteAccountData", async () => {
       for (const table of [
+        "live_deltas",
         "version_patches",
         "version_blobs",
         "file_versions",
@@ -724,18 +728,75 @@ export class SyncDb {
     }));
   }
 
+  async deltaHeads(account: string, vault: string): Promise<Record<string, DeltaHead>> {
+    const rows = await this.sql.all<{file_id:string; base_mac:string; edits:number; started_at:number; patch_bytes:number}>(
+      `SELECT d.file_id,d.base_mac,d.edits,d.started_at,d.patch_bytes FROM live_deltas d
+       JOIN objects o ON o.account_id=d.account_id AND o.file_id=d.file_id
+       WHERE d.account_id=? AND o.vault_name=?`, [account, vault]);
+    return Object.fromEntries(rows.map(r => [r.file_id, {
+      baseMac: r.base_mac, edits: Number(r.edits), startedAt: Number(r.started_at), bytes: Number(r.patch_bytes),
+    }]));
+  }
+
+  async liveDelta(account: string, id: string) {
+    const row = await this.sql.get<{base_mac:string; base_size:number; patch_json:string; edits:number; started_at:number}>(
+      "SELECT * FROM live_deltas WHERE account_id=? AND file_id=?", [account,id]);
+    return row && { baseMac: row.base_mac, baseSize: Number(row.base_size), patchCipher: JSON.parse(row.patch_json) as LiveDelta["patchCipher"],
+      edits: Number(row.edits), startedAt: Number(row.started_at) };
+  }
+
+  private async clearDelta(account: string, id: string) {
+    await this.sql.run("DELETE FROM live_deltas WHERE account_id=? AND file_id=?", [account,id]);
+  }
+
   async putObjectRevision(
     row: Omit<ObjectRow, "rev" | "updatedAt">,
     parentRev: number | null,
     writeBlob: () => Promise<void>,
     renamed = false,
     recordVersion?: (row: ObjectRow) => Promise<HistoryWriteResult>,
+    options: {
+      delta?: LiveDelta & { parentMac: string; bytes: number; policy: SyncPolicy };
+      compact?: boolean;
+      expectedMac?: string;
+      atomicHistory?: boolean;
+    } = {},
   ): Promise<PutRevisionResult> {
+    const { delta, compact, expectedMac } = options;
     let historyRow: ObjectRow | null = null;
+    const saveHistory = async (tip: ObjectRow) => {
+      if (recordVersion && options.atomicHistory) return recordVersion(tip);
+      if (recordVersion) historyRow = tip;
+      return noHistory();
+    };
     try {
       const result: PutRevisionResult = await this.transaction("putObjectRevision", async (): Promise<PutRevisionResult> => {
-        const existing = await this.findObject(row.accountId, row.fileId);
-        if (existing && existing.contentMac === row.contentMac && existing.encoding === row.encoding) {
+        const existing = await this.lockTip(row.accountId, row.fileId);
+        if (existing && expectedMac && (existing.contentMac !== expectedMac || existing.rev !== parentRev ||
+            existing.vaultName !== row.vaultName)) {
+          return { status: "conflict", reason: "parent_rev", current: existing };
+        }
+        const active = (delta || compact) && existing ? await this.liveDelta(row.accountId, row.fileId) : undefined;
+        if (delta) {
+          if (!existing || existing.rev !== parentRev || existing.contentMac !== delta.parentMac ||
+              existing.vaultName !== row.vaultName || existing.encoding !== row.encoding ||
+              (existing.pathMac && existing.pathMac !== row.pathMac) ||
+              (active?.baseMac ?? existing.contentMac) !== delta.baseMac) {
+            return { status: "conflict", reason: existing ? "parent_rev" : "deleted", current: existing ?? null };
+          }
+          const policy = delta.policy;
+          if (delta.bytes >= policy.deltaBytes || (active?.edits ?? 0) + 1 >= policy.deltaEdits ||
+              (active && Date.now() - active.startedAt >= policy.deltaAgeMs) ||
+              Math.max(existing.size, row.size) > policy.snapshotBytes) throw new HttpError(428, "Full upload required");
+          if (delta.patchCipher.v === 0) {
+            try {
+              validatePatch(Buffer.from(delta.patchCipher.raw, "base64"), active?.baseSize ?? existing.size, row.size);
+            } catch {
+              throw new HttpError(400, "Invalid patch instructions");
+            }
+          }
+        }
+        if (!(compact && active) && existing && existing.contentMac === row.contentMac && existing.encoding === row.encoding) {
           const samePath = existing.vaultName === row.vaultName
             && existing.pathMac !== ""
             && existing.pathMac === row.pathMac;
@@ -782,19 +843,20 @@ export class SyncDb {
             return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
           }
           await this.appendChange(moved, "upsert");
-          if (recordVersion) historyRow = moved;
-          return { status: "updated", row: moved, history: noHistory() };
+          return { status: "updated", row: moved, history: await saveHistory(moved) };
         }
         if (!existing) {
           if (parentRev !== null) {
             return { status: "conflict", reason: "deleted", current: null };
           }
           const created: ObjectRow = { ...row, rev: 1, updatedAt: Date.now() };
+          await this.clearDelta(row.accountId, row.fileId);
+          await this.sql.run("DELETE FROM trash WHERE account_id=? AND file_id=?", [row.accountId, row.fileId]);
+          await this.deleteObjectHash(row.accountId, row.fileId);
           await this.insertObject(created);
           await this.appendChange(created, "upsert");
           await writeBlob();
-          if (recordVersion) historyRow = created;
-          return { status: "created", row: created, history: noHistory() };
+          return { status: "created", row: created, history: await saveHistory(created) };
         }
         if (parentRev === null || parentRev !== existing.rev) {
           return { status: "conflict", reason: "parent_rev", current: existing };
@@ -823,9 +885,17 @@ export class SyncDb {
           return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
         }
         await this.appendChange(updated, "upsert");
-        await writeBlob();
-        if (recordVersion) historyRow = updated;
-        return { status: "updated", row: updated, history: noHistory() };
+        await this.clearDelta(row.accountId, row.fileId);
+        if (delta) {
+          await this.sql.run(`INSERT INTO live_deltas
+            (account_id,file_id,base_mac,base_size,patch_json,edits,started_at,patch_bytes) VALUES (?,?,?,?,?,?,?,?)`,
+            [row.accountId,row.fileId,delta.baseMac,active?.baseSize ?? existing.size,JSON.stringify(delta.patchCipher),
+             (active?.edits ?? 0) + 1,active?.startedAt ?? updated.updatedAt,delta.bytes]);
+        } else {
+          await this.deleteObjectHash(row.accountId, row.fileId);
+          await writeBlob();
+        }
+        return { status: "updated", row: updated, history: await saveHistory(updated) };
       });
       if (recordVersion && historyRow && (result.status === "created" || result.status === "updated")) {
         try {
@@ -851,12 +921,13 @@ export class SyncDb {
     `, [row.accountId, row.fileId, row.vaultName, row.pathCipher, row.contentMac, row.size, row.mtime, row.updatedAt, row.encoding, row.rev, row.pathMac]);
   }
 
-  async deleteObjects(accountId: string, fileIds: string[], vaultName: string): Promise<string[]> {
+  async deleteObjects(accountId: string, fileIds: string[], vaultName: string, expected?: Record<string, number>): Promise<string[]> {
     const removed: string[] = [];
     await this.transaction("deleteObjects", async () => {
       for (const fileId of fileIds) {
-        const row = await this.findObject(accountId, fileId);
+        const row = await this.lockTip(accountId, fileId);
         if (!row || row.vaultName !== vaultName) continue;
+        if (expected && expected[fileId] !== row.rev) throw new HttpError(409, "Remote changed before deletion");
         await this.moveToTrash(row);
         await this.appendChange(row, "delete");
         await this.sql.run("DELETE FROM objects WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
@@ -951,6 +1022,7 @@ export class SyncDb {
     ]);
     await this.transaction("deleteVault", async () => {
       for (const fileId of retentionIds) {
+        await this.clearDelta(accountId, fileId);
         await this.sql.run("DELETE FROM file_retention WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
       }
       for (const versionId of versionIds) await this.deletePatch(accountId, versionId);
@@ -1450,6 +1522,7 @@ export class SyncDb {
       [accountId, olderThan],
     );
     for (const row of aged) {
+      if (!await this.findObject(accountId, row.file_id)) await this.clearDelta(accountId, row.file_id);
       await this.sql.run("DELETE FROM trash WHERE account_id = ? AND file_id = ?", [accountId, row.file_id]);
       removed.push(row.file_id);
     }
@@ -1459,6 +1532,7 @@ export class SyncDb {
         [accountId],
       );
       for (const row of extra.slice(maxFiles)) {
+        if (!await this.findObject(accountId, row.file_id)) await this.clearDelta(accountId, row.file_id);
         await this.sql.run("DELETE FROM trash WHERE account_id = ? AND file_id = ?", [accountId, row.file_id]);
         removed.push(row.file_id);
       }
@@ -1753,6 +1827,12 @@ function schema(dialect: Queryable["dialect"]): string[] {
       encrypted INTEGER NOT NULL DEFAULT 0,
       vault_id VARCHAR(64) NOT NULL DEFAULT '',
       PRIMARY KEY (account_id, vault_name)
+    )`,
+    `CREATE TABLE IF NOT EXISTS live_deltas (
+      account_id VARCHAR(64) NOT NULL, file_id VARCHAR(64) NOT NULL,
+      base_mac VARCHAR(64) NOT NULL, base_size BIGINT NOT NULL, patch_json ${large} NOT NULL,
+      edits BIGINT NOT NULL, started_at BIGINT NOT NULL, patch_bytes BIGINT NOT NULL,
+      PRIMARY KEY (account_id, file_id)
     )`,
     `CREATE TABLE IF NOT EXISTS objects (
       account_id VARCHAR(64) NOT NULL,
