@@ -42,7 +42,7 @@ export type StorageConfig =
   | ({ kind: "qiniu" } & QiniuConfig)
   | ({ kind: "r2" } & R2Config);
 
-export const DEFAULT_INLINE_BLOB_BYTES = 128;
+export const DEFAULT_INLINE_BLOB_BYTES = 10 * 1024;
 
 export interface AppConfig {
   port: number;
@@ -57,6 +57,7 @@ export interface AppConfig {
   storage: StorageConfig;
   sessionTtlMs: number;
   adminKey: string;
+  syncPolicy?: import("../shared/src/protocol").SyncPolicy;
   batchSize: number;
 }
 
@@ -90,6 +91,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const requireEncryption = env.REQUIRE_ENCRYPTION
     ? env.REQUIRE_ENCRYPTION === "true"
     : mode === "central";
+  function threshold(name: string, fallback: number): number {
+    const value = Number(env[name] ?? fallback);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(name + " must be a positive integer");
+    return value;
+  }
+  const storage = resolveStorage(env);
   const batchRaw = Number(env.SYNC_BATCH_SIZE ?? "100");
   const batchSize = Number.isSafeInteger(batchRaw) && batchRaw > 0 ? Math.min(200, batchRaw) : 100;
   return {
@@ -102,10 +109,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     requireEncryption,
     accessToken: env.ACCESS_TOKEN?.trim() ?? "",
     database: resolveDatabase(env, dataDir),
-    storage: resolveStorage(env),
+    storage,
     sessionTtlMs,
     adminKey: env.ADMIN_KEY?.trim() ?? "",
     batchSize,
+    syncPolicy: {
+      checkpointBytes: threshold("SYNC_CHECKPOINT_MAX_BYTES", 524288),
+      inlineBytes: storage.kind === "r2" ? storage.inlineMaxBytes : 0,
+      deltaBytes: threshold("SYNC_DELTA_MAX_BYTES", 10240),
+      deltaEdits: threshold("SYNC_DELTA_MAX_EDITS", 100),
+      deltaAgeMs: threshold("SYNC_DELTA_MAX_AGE_MS", 86400000),
+      snapshotBytes: threshold("SYNC_SNAPSHOT_MAX_BYTES", 4194304),
+      verifyMs: threshold("SYNC_VERIFY_INTERVAL_MS", 300000),
+      batchBytes: threshold("SYNC_BATCH_MAX_BYTES", 8388608),
+    },
   };
 }
 

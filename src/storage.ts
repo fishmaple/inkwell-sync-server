@@ -36,6 +36,7 @@ export function createBlobStore(config: AppConfig, db: SyncDb): BlobStore {
     db,
     new R2Client(config.storage.endpoint, config.storage.bucket, config.storage),
     config.storage.inlineMaxBytes,
+    config.syncPolicy?.checkpointBytes,
   );
 }
 

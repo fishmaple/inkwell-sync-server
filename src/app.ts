@@ -1,4 +1,5 @@
 import { countFiles } from "../shared/src/counts";
+import { applyPatch } from "../shared/src/patch";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -452,6 +453,13 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     let bytes: Uint8Array;
     try {
       bytes = plainBytes(await blobs.get(account.id, fileId));
+      const delta = await db.liveDelta(account.id, fileId);
+      if (delta) {
+        bytes = applyPatch(bytes, plainBytes(JSON.stringify(delta.patchCipher)), row.size);
+        if (bytes.length !== row.size || createHash("sha256").update(bytes).digest("hex") !== row.contentMac) {
+          throw new Error("Invalid reconstructed file");
+        }
+      }
     } catch {
       return c.html(messagePage("File not found", "The file body is missing from storage."), 404);
     }
@@ -501,6 +509,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     oidc: Boolean(config.oidc),
     devLogin: config.allowDevLogin,
     batchSize: config.batchSize,
+    syncPolicy: config.syncPolicy,
   }));
 
   api.get("/bootstrap", async (c) => {
@@ -606,6 +615,12 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.json({ ok: true, deleted: removed.fileIds.length });
   });
 
+  api.get("/delta-heads", async (c) => {
+    const { accountId } = await requireToken(c);
+    const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
+    return c.json({ heads: await db.deltaHeads(accountId, name), now: Date.now() });
+  });
+
   api.get("/manifest", async (c) => {
     const { accountId } = await requireToken(c);
     const key = (c.req.query("vault") ?? "").trim();
@@ -629,7 +644,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   api.post("/urls", async (c) => {
     const { accountId } = await requireToken(c);
-    const body = parseJson(await readBody(c, 1024 * 1024)) as { vault?: unknown; downloads?: unknown; uploads?: unknown };
+    const body = parseJson(await readBody(c, 1024 * 1024)) as { vault?: unknown; cumulative?: boolean; downloads?: unknown; uploads?: unknown };
     const vaultName = await vaultNameFromQuery(accountId, typeof body.vault === "string" ? body.vault : undefined);
     const started = Date.now();
     const downloads = stringList(body.downloads);
@@ -640,6 +655,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       accountId,
       vaultName,
       origin: publicOrigin(c),
+      cumulative: body.cumulative === true,
       downloads,
       uploads,
     });
@@ -657,9 +673,28 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (payload.encoding !== "e2ee" && await db.vaultEncrypted(accountId, vaultName)) {
       throw new HttpError(409, "This vault is encrypted and no longer accepts plaintext");
     }
-    const grant = await db.getUploadGrant(accountId, fileId);
-    if (!grant || grant.expiresAt <= Date.now()) throw new HttpError(400, "The upload URL has expired");
-    if (grant.bytes !== payload.blobBytes) throw new HttpError(400, "Uploaded object size does not match");
+    const options = commitBody as { liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
+    const live = options.liveDelta;
+    const policy = config.syncPolicy;
+    let delta;
+    if (live) {
+      if (!policy || payload.blobBytes !== 0 || !payload.parentRev || payload.renamed ||
+          !FILE_ID.test(live.baseMac) || !FILE_ID.test(live.parentMac)) throw new HttpError(400, "Invalid delta");
+      const patchCipher = parseCipher(live.patchCipher, config.requireEncryption);
+      const raw = patchCipher.v === 0 ? patchCipher.raw : patchCipher.ct;
+      const decoded = Buffer.from(raw, "base64");
+      const bytes = decoded.length - (patchCipher.v === 1 ? 16 : 0);
+      if (cipherEncoding(patchCipher) !== payload.encoding || bytes < 4 || decoded.toString("base64") !== raw ||
+          (patchCipher.v === 1 && Buffer.from(patchCipher.iv, "base64").length !== 12)) {
+        throw new HttpError(400, "Invalid patch envelope");
+      }
+      delta = { policy, bytes, patchCipher, baseMac: live.baseMac, parentMac: live.parentMac };
+    }
+    const grant = delta ? undefined : await db.getUploadGrant(accountId, fileId);
+    if (!delta) {
+      if (!grant || grant.expiresAt <= Date.now()) throw new HttpError(400, "The upload URL has expired");
+      if (grant.bytes !== payload.blobBytes) throw new HttpError(400, "Uploaded object size does not match");
+    }
     const room = await db.vaultRoom(accountId, vaultName, fileId, payload.size);
     if (room) throw new HttpError(413, room);
     const revisionStarted = Date.now();
@@ -674,16 +709,22 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       mtime: payload.mtime,
       encoding: payload.encoding,
     }, payload.parentRev ?? null, async () => {
-      await finishUpload(config, db, blobs, accountId, fileId, payload.encoding);
-    }, payload.renamed === true, recordHistory(db, blobs, history));
+      await finishUpload(config, db, blobs, accountId, fileId, payload.encoding, Date.now(), options.blobHash);
+    }, payload.renamed === true, delta ? undefined : recordHistory(db, blobs, history), {
+      delta,
+      compact: options.compact === true,
+      expectedMac: options.parentMac,
+      atomicHistory: config.storage.kind === "database" || (config.storage.kind === "r2" &&
+        (grant?.kind === "server" || grant?.kind === "inline") && payload.blobBytes < (policy?.checkpointBytes ?? 0)),
+    });
     logSlow("commit revision", Date.now() - revisionStarted, {
       fileId: fileId.slice(0, 12),
-      grant: grant.kind,
+      grant: grant?.kind ?? "delta",
       status: result.status,
       bytes: payload.blobBytes,
     });
     try {
-      await discardUpload(config, db, accountId, fileId);
+      if (!delta) await discardUpload(config, db, accountId, fileId);
     } catch {
       console.error("Failed to clear an upload slot");
     }
@@ -691,7 +732,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (result.status === "conflict") {
       logSlow("commit total", Date.now() - commitStarted, {
         fileId: fileId.slice(0, 12),
-        grant: grant.kind,
+        grant: grant?.kind ?? "delta",
         status: "conflict",
         bytes: payload.blobBytes,
       });
@@ -710,7 +751,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     await db.rememberVault(accountId, vaultName, payload.encoding === "e2ee");
     logSlow("commit total", Date.now() - commitStarted, {
       fileId: fileId.slice(0, 12),
-      grant: grant.kind,
+      grant: grant?.kind ?? "delta",
       status: result.status,
       bytes: payload.blobBytes,
     });
@@ -883,10 +924,13 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const { accountId } = await requireToken(c);
     const row = await db.findObject(accountId, fileId);
     if (!row) throw new HttpError(404, "This file is not on the server");
+    const liveDelta = await db.liveDelta(accountId, fileId);
+    if (liveDelta && c.req.query("cumulative") !== "1") throw new HttpError(426, "Update Inkwell to read cumulative deltas");
     const contentCipher = JSON.parse(await blobs.get(accountId, fileId)) as PayloadCipher;
     return c.json({
       vault: row.vaultName,
       pathCipher: JSON.parse(row.pathCipher) as PayloadCipher,
+      liveDelta,
       contentCipher,
       contentMac: row.contentMac,
       size: row.size,
@@ -897,9 +941,9 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   api.post("/deletions", async (c) => {
-    const raw = await readBody(c, 1024 * 1024);
+    const raw = await readBody(c, 2 * 1024 * 1024);
     const { accountId } = await requireToken(c);
-    const body = parseJson(raw) as { ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown };
+    const body = parseJson(raw) as { expected?: Record<string, number>; ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown };
     const vault = parseVaultName(typeof body.vault === "string" ? body.vault : undefined);
     if (!Array.isArray(body.ids) || body.ids.length > 10000 || body.ids.some((id) => typeof id !== "string" || !FILE_ID.test(id))) {
       throw new HttpError(400, "Invalid deletion list");
@@ -910,7 +954,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (body.localCount === 0 && body.clearUnnamed === true) {
       throw new HttpError(409, "The local vault is empty, so the server backup was not cleared");
     }
-    const removed = await db.deleteObjects(accountId, body.ids, vault);
+    const removed = await db.deleteObjects(accountId, body.ids, vault, body.expected);
     if (body.clearUnnamed === true && body.localCount > 0) {
       removed.push(...await db.deleteUnnamed(accountId));
     }
