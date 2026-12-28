@@ -318,7 +318,11 @@ async function writeCheckpointFromTip(
   checkpointBody?: string,
 ): Promise<HistoryWriteResult> {
   const versionId = bytesToHex(randomBytes(32));
-  const json = checkpointBody ?? await blobs.get(row.accountId, row.fileId);
+  const key = checkpointBody === undefined ? await db.physicalId(row.accountId, row.fileId) : undefined;
+  const json = checkpointBody ?? await blobs.get(row.accountId, key!);
+  if (key && (await db.findObject(row.accountId, row.fileId))?.rev !== row.rev) {
+    throw new Error("Tip moved during checkpoint read");
+  }
   await blobs.putVersion(row.accountId, versionId, json);
   await db.insertFileVersion({
     accountId: row.accountId,

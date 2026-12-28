@@ -1,3 +1,5 @@
+import { Jobs, jobSchema } from "./jobs";
+import { observe } from "./metrics";
 import { validatePatch } from "../shared/src/patch";
 import { HttpError } from "./http-error";
 import type { LiveDelta, SyncPolicy, DeltaHead } from "../shared/src/protocol";
@@ -172,8 +174,10 @@ export class SyncDb {
   private readonly inTransaction = new AsyncLocalStorage<boolean>();
   private readonly sql: Queryable;
 
+  readonly jobs: Jobs;
   constructor(raw: Queryable) {
-    this.sql = this.serialize(raw);
+    this.sql = raw.exclusive ? raw : this.serialize(raw);
+    this.jobs = new Jobs(this.sql);
   }
 
   get dialect(): Queryable["dialect"] {
@@ -181,7 +185,7 @@ export class SyncDb {
   }
 
   /**
-   * Every statement and transaction shares one database connection, so a plain
+   * On SQLite every statement and transaction shares one database connection, so a plain
    * query issued while a transaction is open would silently join that transaction.
    * Serialize all access; statements inside a transaction re-enter without locking.
    */
@@ -205,6 +209,7 @@ export class SyncDb {
     this.txTail = new Promise<void>((resolve) => { release = resolve; });
     const waiting = Date.now();
     await previous;
+    observe("sqlite_queue_wait", Date.now() - waiting);
     logSlow("db lock wait", Date.now() - waiting, { op: label }, 200);
     try {
       return await work();
@@ -214,9 +219,11 @@ export class SyncDb {
   }
 
   private async transaction<T>(label: string, work: () => Promise<T>): Promise<T> {
+    if (this.inTransaction.getStore()) throw new Error("Nested transaction");
     const started = Date.now();
     try {
-      return await this.withLock(label, () => this.inTransaction.run(true, async () => {
+      const execute = () => this.inTransaction.run(true, async () => {
+        const acquired = Date.now();
         await this.beginWrite();
         try {
           const result = await work();
@@ -224,17 +231,35 @@ export class SyncDb {
           return result;
         } catch (error) {
           try {
+            observe("rollback");
             await this.sql.exec("ROLLBACK");
           } catch {
             // The transaction may already be closed.
           }
           throw error;
-        }
-      }));
+        } finally { observe("transaction_hold", Date.now() - acquired); }
+      });
+      return await (this.sql.exclusive ? this.sql.exclusive(execute) : this.withLock(label, execute));
     } finally {
+      observe("transaction_total", Date.now() - started);
       logSlow(`tx ${label}`, Date.now() - started);
     }
   }
+
+  async throttled(key: string, limit: number, windowMs: number) {
+    return this.transaction("loginBucket", async () => {
+      const now = Date.now();
+      const suffix = this.dialect === "mysql" ? "ON DUPLICATE KEY UPDATE hits=hits" : "ON CONFLICT(bucket_id) DO NOTHING";
+      await this.sql.run(`INSERT INTO login_buckets(bucket_id,expires_at,hits) VALUES(?,?,0) ${suffix}`, [key,now+windowMs]);
+      await this.sql.run(`UPDATE login_buckets SET hits=CASE WHEN expires_at<=? THEN 1 ELSE hits+1 END,
+        expires_at=CASE WHEN expires_at<=? THEN ? ELSE expires_at END WHERE bucket_id=?`, [now,now,now+windowMs,key]);
+      const row = await this.sql.get<{hits:number}>("SELECT hits FROM login_buckets WHERE bucket_id=?", [key]);
+      return Number(row?.hits) > limit;
+    });
+  }
+
+  poolStats() { return this.sql.poolStats?.() ?? { max: 1 }; }
+  async ping() { await this.sql.get("SELECT 1 AS ok"); }
 
   async close(): Promise<void> {
     await this.sql.close();
@@ -268,10 +293,17 @@ export class SyncDb {
       displayName,
       createdAt: Date.now(),
     };
-    await this.sql.run(
-      "INSERT INTO accounts (id, subject, display_name, created_at) VALUES (?, ?, ?, ?)",
-      [account.id, account.subject, account.displayName, account.createdAt],
-    );
+    try {
+      await this.sql.run(
+        "INSERT INTO accounts (id, subject, display_name, created_at) VALUES (?, ?, ?, ?)",
+        [account.id, account.subject, account.displayName, account.createdAt],
+      );
+    } catch (error) {
+      if (!isUniqueError(error)) throw error;
+      const winner = await this.findAccountBySubject(subject);
+      if (!winner) throw error;
+      return winner;
+    }
     return account;
   }
 
@@ -305,7 +337,7 @@ export class SyncDb {
       [code],
     );
     if (!row) return undefined;
-    await this.sql.run("DELETE FROM login_codes WHERE code = ?", [code]);
+    if (!(await this.sql.run("DELETE FROM login_codes WHERE code = ?", [code]))) return undefined;
     if (Number(row.expires_at) <= Date.now() || row.state !== state) return undefined;
     return row.account_id;
   }
@@ -320,7 +352,7 @@ export class SyncDb {
       return undefined;
     }
     if (!row.account_id) return null;
-    await this.sql.run("DELETE FROM device_codes WHERE code = ?", [code]);
+    if (!(await this.sql.run("DELETE FROM device_codes WHERE code = ?", [code]))) return undefined;
     return row.account_id;
   }
 
@@ -415,23 +447,81 @@ export class SyncDb {
     return row ? (row.display_code || row.code) : undefined;
   }
 
-  async enqueueBlobCleanup(accountId: string, kind: "file" | "version", ids: string[]): Promise<void> {
-    const now = Date.now();
+  async enqueueBlobCleanup(accountId: string, kind: "file" | "version" | "physical" | "upload", ids: string[], delay = 0) {
+    const suffix = this.dialect === "mysql" ? "ON DUPLICATE KEY UPDATE key_id=key_id" : "ON CONFLICT(account_id,kind,key_id) DO NOTHING";
     for (const id of ids) {
-      try {
-        await this.sql.run(
-          "INSERT INTO blob_cleanup (account_id, kind, key_id, attempts, next_at, last_error) VALUES (?, ?, ?, 0, ?, '')",
-          [accountId, kind, id, now],
-        );
-      } catch {
-        // Already queued.
-      }
+      await this.sql.run(`INSERT INTO blob_cleanup(account_id,kind,key_id,attempts,next_at,last_error)
+        VALUES (?,?,?,0,?,'') ${suffix}`, [accountId,kind,id,Date.now()+delay]);
     }
+  }
+
+  async physicalId(account: string, file: string) {
+    const ref = await this.sql.get<{physical_id:string}>(
+      "SELECT physical_id FROM blob_refs WHERE account_id=? AND file_id=?", [account,file]);
+    return ref?.physical_id ?? file;
+  }
+
+  // Called only inside the revision transaction. Staged objects start with a delayed GC ticket.
+  async publishBlob(account: string, file: string, key: string, pinned = false, retireLegacy = false) {
+    const old = await this.physicalId(account,file);
+    await this.sql.run("DELETE FROM blob_refs WHERE account_id=? AND file_id=?", [account,file]);
+    await this.sql.run("INSERT INTO blob_refs(account_id,file_id,physical_id,pinned) VALUES(?,?,?,?)",
+      [account,file,key,pinned ? 1 : 0]);
+    await this.completeBlobCleanup(account,"physical",key);
+    if (old !== key && (retireLegacy || old !== file || await this.sql.get(
+      "SELECT file_id FROM objects WHERE account_id=? AND file_id=? AND rev>1", [account,file]))) {
+      await this.enqueueBlobCleanup(account,"physical",[old],86400000);
+    }
+  }
+
+  async referenced(account: string, key: string) {
+    return !!await this.sql.get(`SELECT file_id FROM blob_refs WHERE account_id=? AND physical_id=?
+      UNION ALL SELECT file_id FROM objects WHERE account_id=? AND file_id=? AND NOT EXISTS
+        (SELECT 1 FROM blob_refs WHERE account_id=? AND file_id=?)
+      UNION ALL SELECT file_id FROM trash WHERE account_id=? AND file_id=? AND NOT EXISTS
+        (SELECT 1 FROM blob_refs WHERE account_id=? AND file_id=?)`,
+      [account,key, account,key, account,key, account,key, account,key]);
+  }
+
+  async cleanupStats() {
+    const row = await this.sql.get<{ total: number; oldest: number | null; retried: number }>(
+      "SELECT COUNT(*) AS total, MIN(next_at) AS oldest, SUM(CASE WHEN attempts>0 THEN 1 ELSE 0 END) AS retried FROM blob_cleanup");
+    return { queued: Number(row?.total ?? 0), retried: Number(row?.retried ?? 0),
+      oldestOverdueMs: row?.oldest ? Math.max(0, Date.now() - Number(row.oldest)) : 0 };
+  }
+
+  async detachDeleted(account: string, file: string) {
+    return this.transaction("detachDeleted", async () => {
+      if (await this.lockTip(account,file) || await this.sql.get("SELECT file_id FROM trash WHERE account_id=? AND file_id=?", [account,file])) return;
+      const key = await this.physicalId(account,file);
+      await this.sql.run("DELETE FROM blob_refs WHERE account_id=? AND file_id=?", [account,file]);
+      await this.deleteObjectHash(account,file);
+      await this.enqueueBlobCleanup(account,"physical",[key], 3600000);
+    });
+  }
+
+  async layoutPage(cursor: string, limit: number) {
+    const [account="", file=""] = cursor.split(":");
+    return this.sql.all<{account_id:string; file_id:string; rev:number; physical_id:string|null; pinned:number|null; size:number}>(
+      `SELECT o.account_id,o.file_id,o.rev,r.physical_id,r.pinned,o.size FROM objects o
+       LEFT JOIN blob_refs r ON o.account_id=r.account_id AND o.file_id=r.file_id
+       WHERE o.account_id>? OR (o.account_id=? AND o.file_id>?)
+       ORDER BY o.account_id,o.file_id LIMIT ?`, [account,account,file,limit]);
+  }
+
+  async switchLayout(account: string, file: string, rev: number, old: string, key: string, inline?: string) {
+    return this.transaction("switchLayout", async () => {
+      const row = await this.lockTip(account,file);
+      if (row?.rev !== rev || await this.physicalId(account,file) !== old) return false;
+      if (inline !== undefined) await this.putBlob(account,key,inline);
+      await this.publishBlob(account,file,key,false,true);
+      return true;
+    });
   }
 
   async listBlobCleanup(limit: number, now: number): Promise<Array<{
     accountId: string;
-    kind: "file" | "version";
+    kind: "file" | "version" | "physical" | "upload";
     keyId: string;
     attempts: number;
   }>> {
@@ -443,17 +533,17 @@ export class SyncDb {
     }>("SELECT account_id, kind, key_id, attempts FROM blob_cleanup WHERE next_at <= ? ORDER BY next_at LIMIT ?", [now, limit]);
     return rows.map((row) => ({
       accountId: row.account_id,
-      kind: row.kind === "version" ? "version" : "file",
+      kind: row.kind === "version" ? "version" : row.kind === "physical" ? "physical" : row.kind === "upload" ? "upload" : "file",
       keyId: row.key_id,
       attempts: Number(row.attempts ?? 0),
     }));
   }
 
-  async completeBlobCleanup(accountId: string, kind: "file" | "version", keyId: string): Promise<void> {
+  async completeBlobCleanup(accountId: string, kind: "file" | "version" | "physical" | "upload", keyId: string): Promise<void> {
     await this.sql.run("DELETE FROM blob_cleanup WHERE account_id = ? AND kind = ? AND key_id = ?", [accountId, kind, keyId]);
   }
 
-  async retryBlobCleanup(accountId: string, kind: "file" | "version", keyId: string, attempts: number, nextAt: number, error: string): Promise<void> {
+  async retryBlobCleanup(accountId: string, kind: "file" | "version" | "physical" | "upload", keyId: string, attempts: number, nextAt: number, error: string): Promise<void> {
     await this.sql.run(
       "UPDATE blob_cleanup SET attempts = ?, next_at = ?, last_error = ? WHERE account_id = ? AND kind = ? AND key_id = ?",
       [attempts, nextAt, error.slice(0, 500), accountId, kind, keyId],
@@ -467,6 +557,8 @@ export class SyncDb {
     const fileIds = [...new Set([...files, ...trashed].map((row) => row.file_id))];
     const versionIds = versions.map((row) => row.version_id);
     await this.transaction("deleteAccountData", async () => {
+      await this.enqueueBlobCleanup(accountId,"file",fileIds);
+      await this.enqueueBlobCleanup(accountId,"version",versionIds);
       for (const table of [
         "live_deltas",
         "version_patches",
@@ -684,11 +776,19 @@ export class SyncDb {
     );
     if (!row) {
       const id = crypto.randomUUID();
-      await this.sql.run(
-        "INSERT INTO vault_policies (account_id, vault_name, encrypted, vault_id) VALUES (?, ?, ?, ?)",
-        [accountId, vaultName, encrypted ? 1 : 0, id],
-      );
-      return id;
+      try {
+        await this.sql.run(
+          "INSERT INTO vault_policies (account_id, vault_name, encrypted, vault_id) VALUES (?, ?, ?, ?)",
+          [accountId, vaultName, encrypted ? 1 : 0, id],
+        );
+        return id;
+      } catch (error) {
+        if (!isUniqueError(error)) throw error;
+        const existing = await this.findVaultByName(accountId, vaultName);
+        if (!existing) throw error;
+        if (encrypted) await this.sql.run("UPDATE vault_policies SET encrypted=1 WHERE account_id=? AND vault_name=?", [accountId,vaultName]);
+        return existing.id;
+      }
     }
     const id = row.vault_id || await this.assignVaultId(accountId, vaultName);
     if (encrypted && Number(row.encrypted) !== 1) {
@@ -771,7 +871,14 @@ export class SyncDb {
     };
     try {
       const result: PutRevisionResult = await this.transaction("putObjectRevision", async (): Promise<PutRevisionResult> => {
+        if (this.dialect !== "sqlite") {
+          await this.sql.get("SELECT account_id FROM vault_policies WHERE account_id=? AND vault_name=? FOR UPDATE",
+            [row.accountId, row.vaultName]);
+        }
         const existing = await this.lockTip(row.accountId, row.fileId);
+        if (existing && existing.vaultName !== row.vaultName) throw new HttpError(404, "File not found");
+        const room = await this.vaultRoom(row.accountId, row.vaultName, row.fileId, row.size);
+        if (room) throw new HttpError(413, room);
         if (existing && expectedMac && (existing.contentMac !== expectedMac || existing.rev !== parentRev ||
             existing.vaultName !== row.vaultName)) {
           return { status: "conflict", reason: "parent_rev", current: existing };
@@ -924,7 +1031,7 @@ export class SyncDb {
   async deleteObjects(accountId: string, fileIds: string[], vaultName: string, expected?: Record<string, number>): Promise<string[]> {
     const removed: string[] = [];
     await this.transaction("deleteObjects", async () => {
-      for (const fileId of fileIds) {
+      for (const fileId of [...fileIds].sort()) {
         const row = await this.lockTip(accountId, fileId);
         if (!row || row.vaultName !== vaultName) continue;
         if (expected && expected[fileId] !== row.rev) throw new HttpError(409, "Remote changed before deletion");
@@ -965,7 +1072,7 @@ export class SyncDb {
       [state],
     );
     if (!row) return undefined;
-    await this.sql.run("DELETE FROM oauth_states WHERE state = ?", [state]);
+    if (!(await this.sql.run("DELETE FROM oauth_states WHERE state = ?", [state]))) return undefined;
     if (Number(row.expires_at) <= Date.now()) return undefined;
     return { nonce: row.nonce, codeVerifier: row.code_verifier, deviceCode: row.device_code };
   }
@@ -1021,6 +1128,8 @@ export class SyncDb {
       ...versionRows.map((row) => row.file_id),
     ]);
     await this.transaction("deleteVault", async () => {
+      await this.enqueueBlobCleanup(accountId,"file",[...files.map(f => f.fileId), ...trashed.map(t => t.file_id)]);
+      await this.enqueueBlobCleanup(accountId,"version",versionIds);
       for (const fileId of retentionIds) {
         await this.clearDelta(accountId, fileId);
         await this.sql.run("DELETE FROM file_retention WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
@@ -1352,31 +1461,28 @@ export class SyncDb {
     return Math.max(base, max + 1);
   }
 
-  async putUploadGrant(accountId: string, fileId: string, bytes: number, kind: "server" | "inline" | "r2" | "r2-direct", expiresAt: number, sha256 = ""): Promise<void> {
-    const existing = await this.sql.get<{ file_id: string }>(
-      "SELECT file_id FROM upload_grants WHERE account_id = ? AND file_id = ?",
-      [accountId, fileId],
-    );
-    if (existing) {
-      await this.sql.run(
-        "UPDATE upload_grants SET bytes = ?, kind = ?, expires_at = ?, sha256 = ? WHERE account_id = ? AND file_id = ?",
-        [bytes, kind, expiresAt, sha256, accountId, fileId],
-      );
-      return;
-    }
-    await this.sql.run(
-      "INSERT INTO upload_grants (account_id, file_id, bytes, kind, expires_at, sha256) VALUES (?, ?, ?, ?, ?, ?)",
-      [accountId, fileId, bytes, kind, expiresAt, sha256],
-    );
+  async putUploadGrant(accountId: string, fileId: string, bytes: number, kind: "server" | "inline" | "r2" | "r2-direct", expiresAt: number, sha256 = ""): Promise<string> {
+    const uploadId = createHash("sha256").update(crypto.randomUUID()).digest("hex");
+    await this.enqueueBlobCleanup(accountId,"upload",[uploadId],Math.max(0,expiresAt - Date.now()) + 3600000);
+    const update = this.dialect === "mysql"
+      ? "ON DUPLICATE KEY UPDATE bytes=VALUES(bytes),kind=VALUES(kind),expires_at=VALUES(expires_at),sha256=VALUES(sha256),upload_id=VALUES(upload_id)"
+      : "ON CONFLICT(account_id,file_id) DO UPDATE SET bytes=excluded.bytes,kind=excluded.kind,expires_at=excluded.expires_at,sha256=excluded.sha256,upload_id=excluded.upload_id";
+    await this.sql.run(`INSERT INTO upload_grants(account_id,file_id,bytes,kind,expires_at,sha256,upload_id)
+      VALUES (?,?,?,?,?,?,?) ${update}`, [accountId,fileId,bytes,kind,expiresAt,sha256,uploadId]);
+    return uploadId;
   }
 
-  async getUploadGrant(accountId: string, fileId: string): Promise<{ bytes: number; kind: "server" | "inline" | "r2" | "r2-direct"; expiresAt: number; sha256: string } | undefined> {
-    const row = await this.sql.get<{ bytes: number | string; kind: string; expires_at: number | string; sha256: string | null }>(
-      "SELECT bytes, kind, expires_at, sha256 FROM upload_grants WHERE account_id = ? AND file_id = ?",
+  async consumeGrant(account: string, file: string, upload: string) {
+    return this.sql.run("DELETE FROM upload_grants WHERE account_id=? AND file_id=? AND upload_id=?", [account,file,upload]);
+  }
+
+  async getUploadGrant(accountId: string, fileId: string): Promise<{ uploadId: string; bytes: number; kind: "server" | "inline" | "r2" | "r2-direct"; expiresAt: number; sha256: string } | undefined> {
+    const row = await this.sql.get<{ upload_id: string; bytes: number | string; kind: string; expires_at: number | string; sha256: string | null }>(
+      "SELECT upload_id, bytes, kind, expires_at, sha256 FROM upload_grants WHERE account_id = ? AND file_id = ?",
       [accountId, fileId],
     );
     if (!row || (row.kind !== "server" && row.kind !== "inline" && row.kind !== "r2" && row.kind !== "r2-direct")) return undefined;
-    return { bytes: Number(row.bytes), kind: row.kind, expiresAt: Number(row.expires_at), sha256: row.sha256 ?? "" };
+    return { uploadId: row.upload_id, bytes: Number(row.bytes), kind: row.kind, expiresAt: Number(row.expires_at), sha256: row.sha256 ?? "" };
   }
 
   async deleteUploadGrant(accountId: string, fileId: string): Promise<void> {
@@ -1506,36 +1612,35 @@ export class SyncDb {
       rev: Number(row.rev) + 1,
       pathMac: "",
     };
-    await this.transaction("restoreTrash", async () => {
+    return this.transaction("restoreTrash", async () => {
+      if (this.dialect !== "sqlite") await this.sql.get(
+        "SELECT account_id FROM vault_policies WHERE account_id=? AND vault_name=? FOR UPDATE", [accountId,vaultName]);
+      if (await this.lockTip(accountId,fileId)) return undefined;
+      const room = await this.vaultRoom(accountId,vaultName,fileId,restored.size);
+      if (room) throw new HttpError(413,room);
+      if (!await this.sql.run("DELETE FROM trash WHERE account_id=? AND file_id=? AND rev=? AND content_mac=?",
+        [accountId,fileId,row.rev,row.content_mac])) return undefined;
       await this.insertObject(restored);
       await this.appendChange(restored, "upsert");
-      await this.sql.run("DELETE FROM trash WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
       if (row.sha256) await this.setObjectHash(accountId, fileId, row.sha256);
+      return restored;
     });
-    return restored;
   }
 
   async purgeTrash(accountId: string, olderThan: number, maxFiles: number): Promise<string[]> {
     const removed: string[] = [];
-    const aged = await this.sql.all<{ file_id: string }>(
-      "SELECT file_id FROM trash WHERE account_id = ? AND deleted_at < ?",
-      [accountId, olderThan],
-    );
-    for (const row of aged) {
-      if (!await this.findObject(accountId, row.file_id)) await this.clearDelta(accountId, row.file_id);
-      await this.sql.run("DELETE FROM trash WHERE account_id = ? AND file_id = ?", [accountId, row.file_id]);
-      removed.push(row.file_id);
-    }
-    if (maxFiles > 0) {
-      const extra = await this.sql.all<{ file_id: string }>(
-        "SELECT file_id FROM trash WHERE account_id = ? ORDER BY deleted_at DESC",
-        [accountId],
-      );
-      for (const row of extra.slice(maxFiles)) {
-        if (!await this.findObject(accountId, row.file_id)) await this.clearDelta(accountId, row.file_id);
-        await this.sql.run("DELETE FROM trash WHERE account_id = ? AND file_id = ?", [accountId, row.file_id]);
+    const rows = await this.sql.all<{ file_id: string; deleted_at: number | string }>(
+      "SELECT file_id,deleted_at FROM trash WHERE account_id=? ORDER BY deleted_at DESC,file_id", [accountId]);
+    for (const [i,row] of rows.entries()) {
+      if (Number(row.deleted_at) >= olderThan && (!maxFiles || i < maxFiles)) continue;
+      await this.transaction("purgeTrash", async () => {
+        if (await this.lockTip(accountId,row.file_id)) return;
+        if (!await this.sql.run("DELETE FROM trash WHERE account_id=? AND file_id=? AND deleted_at=?",
+          [accountId,row.file_id,row.deleted_at])) return;
+        await this.clearDelta(accountId,row.file_id);
+        await this.enqueueBlobCleanup(accountId,"file",[row.file_id]);
         removed.push(row.file_id);
-      }
+      });
     }
     return removed;
   }
@@ -1648,6 +1753,22 @@ export class SyncDb {
     return Number(row?.n ?? 0);
   }
 
+  /** Create a password identity atomically. Never attach a new credential to an existing account. */
+  async registerLogin(loginId: string, passwordHash: string, passwordSalt: string): Promise<string | undefined> {
+    const id = crypto.randomUUID();
+    try {
+      return await this.transaction("registerLogin", async () => {
+        await this.sql.run("INSERT INTO accounts (id, subject, display_name, created_at) VALUES (?, ?, ?, ?)",
+          [id, "login:" + loginId, loginId, Date.now()]);
+        await this.insertLogin(loginId, id, passwordHash, passwordSalt);
+        return id;
+      });
+    } catch (error) {
+      if (isUniqueError(error)) return undefined;
+      throw error;
+    }
+  }
+
   async insertLogin(loginId: string, accountId: string, passwordHash: string, passwordSalt: string): Promise<void> {
     await this.sql.run(
       "INSERT INTO login_ids (login_id, account_id, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1707,34 +1828,37 @@ export async function openDatabase(config: AppConfig): Promise<SyncDb> {
   const database = config.database.kind === "sqlite"
     ? await openSqlite(config.database.path)
     : config.database.kind === "postgres"
-      ? await openPostgres(config.database.url)
-      : await openMysql(config.database.url);
+      ? await openPostgres(config.database.url, config.pool)
+      : await openMysql(config.database.url, config.pool);
+  try {
+    if (!database.exclusive) return await initialize(database, config);
+    return await database.exclusive(async () => {
+      if (database.dialect === "postgres") {
+        await database.exec("SELECT pg_advisory_lock(572041)");
+        try { return await initialize(database, config); }
+        finally { await database.exec("SELECT pg_advisory_unlock(572041)"); }
+      }
+      const acquired = await database.get<{ok:number}>("SELECT GET_LOCK('inkwell_schema', 30) AS ok");
+      if (!Number(acquired?.ok)) throw new Error("Schema lock unavailable");
+      try { return await initialize(database, config); }
+      finally { await database.exec("SELECT RELEASE_LOCK('inkwell_schema')"); }
+    });
+  }
+  catch (error) { await database.close(); throw error; }
+}
+
+async function initialize(database: Queryable, config: AppConfig) {
   const db = new SyncDb(database);
   for (const statement of schema(database.dialect)) {
     await database.exec(statement);
   }
-  try {
-    await database.exec("ALTER TABLE objects ADD COLUMN encoding VARCHAR(16) NOT NULL DEFAULT 'e2ee'");
-  } catch {
-    // New databases already have this column.
-  }
-  try {
-    await database.exec("ALTER TABLE objects ADD COLUMN vault_name VARCHAR(200) NOT NULL DEFAULT ''");
-  } catch {
-    // New databases already have this column.
-  }
-  try {
-    await database.exec("ALTER TABLE vault_policies ADD COLUMN vault_id VARCHAR(64) NOT NULL DEFAULT ''");
-  } catch {
-    // New databases already have this column.
-  }
-  try {
-    await database.exec("ALTER TABLE objects ADD COLUMN rev BIGINT NOT NULL DEFAULT 1");
-  } catch {
-    // New databases already have this column. Existing rows keep revision 1.
-  }
   for (const statement of [
+    "ALTER TABLE objects ADD COLUMN encoding VARCHAR(16) NOT NULL DEFAULT 'e2ee'",
+    "ALTER TABLE objects ADD COLUMN vault_name VARCHAR(200) NOT NULL DEFAULT ''",
+    "ALTER TABLE vault_policies ADD COLUMN vault_id VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE objects ADD COLUMN rev BIGINT NOT NULL DEFAULT 1",
     ...versionColumnAlters(),
+    "ALTER TABLE upload_grants ADD COLUMN upload_id VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE objects ADD COLUMN path_mac VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE api_tokens ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE vault_policies ADD COLUMN max_files BIGINT NOT NULL DEFAULT 0",
@@ -1749,8 +1873,10 @@ export async function openDatabase(config: AppConfig): Promise<SyncDb> {
   ]) {
     try {
       await database.exec(statement);
-    } catch {
-      // The column is already present.
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code !== "42701" && code !== "ER_DUP_FIELDNAME" &&
+          !(database.dialect === "sqlite" && /duplicate column name/i.test(String(error)))) throw error;
     }
   }
   await database.run("DELETE FROM pairing_codes WHERE secret_hash IS NULL OR secret_hash = ''");
@@ -1783,6 +1909,15 @@ function versionColumnAlters(): string[] {
 function schema(dialect: Queryable["dialect"]): string[] {
   const large = dialect === "mysql" ? "LONGTEXT" : "TEXT";
   return [
+    jobSchema,
+    `CREATE TABLE IF NOT EXISTS login_buckets (
+      bucket_id VARCHAR(64) PRIMARY KEY, expires_at BIGINT NOT NULL, hits INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS blob_refs (
+      account_id VARCHAR(64) NOT NULL, file_id VARCHAR(64) NOT NULL,
+      physical_id VARCHAR(64) NOT NULL, pinned INTEGER NOT NULL,
+      PRIMARY KEY(account_id,file_id), UNIQUE(account_id,physical_id)
+    )`,
     `CREATE TABLE IF NOT EXISTS accounts (
       id VARCHAR(64) PRIMARY KEY,
       subject VARCHAR(512) NOT NULL UNIQUE,

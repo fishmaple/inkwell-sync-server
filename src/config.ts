@@ -45,6 +45,9 @@ export type StorageConfig =
 export const DEFAULT_INLINE_BLOB_BYTES = 10 * 1024;
 
 export interface AppConfig {
+  pool?: import("./pool").PoolSettings;
+  cluster?: boolean;
+  jobs?: { concurrency: number; lease: number; attempts: number; batch: number; pause: boolean; interval: number };
   port: number;
   dataDir: string;
   sessionSecret: string;
@@ -97,6 +100,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     return value;
   }
   const storage = resolveStorage(env);
+  const database = resolveDatabase(env, dataDir);
+  const modeName = env.DEPLOYMENT_MODE?.trim() || "single";
+  if (!["single", "cluster"].includes(modeName)) throw new Error("Invalid DEPLOYMENT_MODE");
+  const cluster = modeName === "cluster";
+  if (cluster && (database.kind === "sqlite" || storage.kind === "file" ||
+      !env.SESSION_SECRET?.trim() || !env.ADMIN_KEY?.trim())) {
+    throw new Error("Cluster requires PostgreSQL/MySQL, shared storage, SESSION_SECRET and ADMIN_KEY");
+  }
+  const max = threshold("DB_POOL_MAX", 10);
+  const perUser = threshold("DB_POOL_PER_USER", Math.min(max, 3));
+  if (perUser > max) throw new Error("DB_POOL_PER_USER exceeds DB_POOL_MAX");
   const batchRaw = Number(env.SYNC_BATCH_SIZE ?? "100");
   const batchSize = Number.isSafeInteger(batchRaw) && batchRaw > 0 ? Math.min(200, batchRaw) : 100;
   return {
@@ -108,7 +122,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     mode,
     requireEncryption,
     accessToken: env.ACCESS_TOKEN?.trim() ?? "",
-    database: resolveDatabase(env, dataDir),
+    database, cluster,
+    pool: { max, perUser, idle: threshold("DB_IDLE_TIMEOUT_MS", 30000),
+      timeout: threshold("DB_ACQUIRE_TIMEOUT_MS", 3000), queue: threshold("DB_QUEUE_MAX", 100) },
+    jobs: { concurrency: threshold("JOB_CONCURRENCY", 2), lease: threshold("JOB_LEASE_MS", 60000),
+      attempts: threshold("JOB_MAX_ATTEMPTS", 5), batch: threshold("MIGRATION_BATCH_SIZE", 20),
+      pause: env.MIGRATION_PAUSED === "true", interval: threshold("MIGRATION_INTERVAL_MS", 1000) },
     storage,
     sessionTtlMs,
     adminKey: env.ADMIN_KEY?.trim() ?? "",
