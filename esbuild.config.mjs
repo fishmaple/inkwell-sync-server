@@ -8,5 +8,7 @@ await esbuild.build({
   format: "esm",
   outfile: "dist/index.js",
   sourcemap: true,
-  external: ["pg", "mysql2", "mysql2/promise"],
+  // Include both JS drivers so the standalone deployment can switch databases.
+  banner: { js: 'import { createRequire as nodeRequire } from "node:module"; const require = nodeRequire(import.meta.url);' },
+  external: ["pg-native"],
 });

@@ -3,10 +3,10 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { AppConfig } from "./config";
+import { DEFAULT_INLINE_BLOB_BYTES, type AppConfig } from "./config";
 import { openDatabase } from "./db";
 import { migrateBlobLayout } from "./migrate";
-import { parseListObjects, parseObjectKey, presignR2Url } from "./r2";
+import { R2Client, parseListObjects, parseObjectKey, presignR2Url } from "./r2";
 import { HybridBlobStore, type BlobStore } from "./storage";
 import { listTransferUrls } from "./urls";
 
@@ -68,13 +68,13 @@ function config(dir: string, storage: AppConfig["storage"]): AppConfig {
   };
 }
 
-test("objects under 128 bytes stay in sqlite and larger ones go to the remote", async () => {
+test("default hybrid storage keeps 10239 bytes in SQLite and routes 10240 to R2", async () => {
   const dir = mkdtempSync(join(tmpdir(), "inkwell-hybrid-"));
   const db = await openDatabase(config(dir, { kind: "file" }));
   const remote = new MemoryStore();
-  const store = new HybridBlobStore(db, remote, 128);
-  const small = "s".repeat(127);
-  const large = "l".repeat(128);
+  const store = new HybridBlobStore(db, remote, DEFAULT_INLINE_BLOB_BYTES);
+  const small = "s".repeat(10239);
+  const large = "l".repeat(10240);
   await store.put(account, smallId, small);
   await store.put(account, largeId, large);
   assert.equal(await db.getBlob(account, smallId), small);
@@ -212,4 +212,112 @@ test("an inline upload hint gets a server URL and an inline grant", async () => 
   } finally {
     await db.close();
   }
+});
+
+test("raising the R2 threshold migrates only smaller bodies once and matches upload grants", async (t) => {
+  t.mock.method(R2Client.prototype, "deleteStaging", async () => {});
+  const dir = mkdtempSync(join(tmpdir(), "inkwell-threshold-"));
+  const cfg = config(dir, {
+    kind: "r2", endpoint: "https://example.r2.cloudflarestorage.com", bucket: "test",
+    inlineMaxBytes: DEFAULT_INLINE_BLOB_BYTES, accessKeyId: "id", secretAccessKey: "secret", apiToken: "",
+  });
+  const db = await openDatabase(cfg);
+  try {
+    const objects = [{ fileId: smallId, size: 10239 }, { fileId: largeId, size: 10240 }];
+    const remote = Object.assign(new MemoryStore(), {
+      list: async () => objects.map(item => ({ ...item, accountId: account })),
+    });
+    for (const item of objects) await remote.put(account, item.fileId, "x".repeat(item.size));
+    writeFileSync(join(dir, "blob-layout.json"), JSON.stringify({ kind: "r2", inlineMaxBytes: 128 }));
+    assert.equal(await migrateBlobLayout(cfg, db, remote), 1);
+    assert.equal(await db.getBlob(account, smallId), "x".repeat(10239));
+    assert.equal(remote.objects.has(`${account}/${smallId}`), false);
+    assert.equal(await remote.get(account, largeId), "x".repeat(10240));
+    assert.equal(await migrateBlobLayout(cfg, db, remote), 0);
+    await listTransferUrls({
+      config: cfg, db, accountId: account, vaultName: "test", origin: "https://sync.example.com",
+      downloads: [], uploads: objects.map(item => ({ fileId: item.fileId, parentRev: null, bytes: item.size })),
+    });
+    assert.equal((await db.getUploadGrant(account, smallId))?.kind, "server");
+    assert.equal((await db.getUploadGrant(account, largeId))?.kind, "r2");
+  } finally {
+    await db.close();
+  }
+});
+
+test("online migration resumes, retains old data and ignores a concurrently edited tip", async () => {
+  const { migrateInlinePage } = await import("./migrate");
+  const dir = mkdtempSync(join(tmpdir(),"inkwell-online-"));
+  const db = await openDatabase(config(dir,{kind:"database"}));
+  const remote = new MemoryStore();
+  const row = {accountId:account, fileId:smallId, pathCipher:"{}",vaultName:"docs",pathMac:"p",
+    contentMac:"a",encoding:"plain" as const,size:5,mtime:1};
+  try {
+    await db.putObjectRevision(row,null,() => remote.put(account,smallId,"first"));
+    await db.putObjectRevision({...row,fileId:largeId},null,() => remote.put(account,largeId,"other"));
+    const cursor = await migrateInlinePage(db, remote, 10240, 1, "");
+    const key = await db.physicalId(account,smallId);
+    assert.notEqual(key, smallId);
+    assert.equal(await db.getBlob(account,key),"first");
+    assert.equal(await remote.get(account,smallId),"first");
+    assert.equal(await db.vaultCursor(account,"docs"),2);
+    assert.equal(await db.physicalId(account,largeId),largeId);
+    await migrateInlinePage(db, remote, 10240, 1, cursor, async () => {
+      await db.putObjectRevision({...row,fileId:largeId,contentMac:"b"},1,() => remote.put(account,largeId,"newer"));
+      return true;
+    });
+    assert.equal(await db.physicalId(account,largeId),largeId);
+    assert.equal(await remote.get(account,largeId),"newer");
+    await migrateInlinePage(db, remote, 3, 2, cursor);
+    const next = await db.physicalId(account,smallId);
+    assert.notEqual(next,key);
+    assert.equal(await remote.get(account,next),"first");
+    assert.equal(await db.getBlob(account,key),"first");
+  } finally { await db.close(); }
+});
+
+test("a stalled R2 copy holds no SQLite lock and a losing upload cannot replace the winner", {timeout:5000}, async t => {
+  const { createApp } = await import("./app");
+  const cfg = config(mkdtempSync(join(tmpdir(), "inkwell-slow-r2-")), {
+    kind:"r2", endpoint:"https://example.invalid", bucket:"fake", accessKeyId:"test", secretAccessKey:"test",
+    apiToken:"", inlineMaxBytes:16,
+  });
+  const db = await openDatabase(cfg);
+  const app = createApp({config:cfg,db});
+  const token = await db.issueToken(account,60000);
+  const post = (path:string, body:unknown) => app.request("/api/v1/"+path, {
+    method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(body),
+  });
+  const latch = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const firstCopy = latch();
+  const resume = latch();
+  const keys: string[] = [];
+  t.mock.method(R2Client.prototype, "stagingSize", async () => 100);
+  t.mock.method(R2Client.prototype, "copyStaging", async (_account:string,_id:string,key:string) => {
+    keys.push(key);
+    if (keys.length === 1) { firstCopy.resolve(); await resume.promise; }
+  });
+  t.mock.method(R2Client.prototype, "deleteStaging", async () => {});
+  const upload = async (mac:string) => {
+    const page = await post("urls",{vault:"docs",uploads:[{fileId:smallId,bytes:100,parentRev:null}]});
+    assert.equal(page.status,200);
+    return post("objects/"+smallId+"/commit",{vault:"docs",blobBytes:100,contentMac:mac,
+      pathCipher:{v:0,raw:"YQ=="},encoding:"plain",size:60,mtime:1,parentRev:null,
+      checkpointCipher:{v:0,raw:Buffer.alloc(60).toString("base64")}});
+  };
+  try {
+    const slow = upload("b".repeat(64));
+    await firstCopy.promise;
+    assert.equal((await app.request("/readyz")).status,200);
+    assert.equal((await upload("c".repeat(64))).status,200);
+    resume.resolve();
+    assert.equal((await slow).status,409);
+    assert.notEqual(keys[0],keys[1]);
+    assert.equal(await db.physicalId(account,smallId),keys[1]);
+    assert.equal((await db.findObject(account,smallId))?.contentMac,"c".repeat(64));
+  } finally { resume.resolve(); await db.close(); }
 });

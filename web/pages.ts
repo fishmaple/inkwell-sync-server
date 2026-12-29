@@ -483,11 +483,11 @@ export function accountPage(options: {
 export function vaultFilesPage(options: {
   vault: { id: string; name: string; files: number; bytes: number; lastSyncAt: number; encrypted: boolean };
   files: Array<{ fileId: string; path: string; size: number; updatedAt: number }>;
-}): string {
+}, render: typeof layout = layout): string {
   const account = `<a class="button secondary" href="/account">${siteText("返回账户", "Back to account")}</a>`;
   const name = options.vault.name || siteText("未命名仓库", "Untitled vault");
   if (options.vault.encrypted) {
-    return layout(name, `
+    return render(name, `
       <p class="lead">${siteText(
         "这个仓库启用了端到端加密。服务器只能统计文件数量，无法读取文件名或内容。",
         "This vault uses end-to-end encryption. The server can only count files; it cannot read file names or contents.",
@@ -514,7 +514,7 @@ export function vaultFilesPage(options: {
         <td>${esc(formatTime(file.updatedAt))}</td>
       </tr>
     `).join("");
-  return layout(name, `
+  return render(name, `
     <p class="lead">${siteText(
       `明文仓库，共 ${options.vault.files} 个文件，${formatBytes(options.vault.bytes)}。`,
       `Plain vault with ${options.vault.files} files, ${formatBytes(options.vault.bytes)} in total.`,
@@ -593,7 +593,7 @@ export function vaultFilePage(options: {
     | { kind: "text"; text: string; truncated: boolean }
     | { kind: "image"; mime: string; base64: string }
     | { kind: "binary" };
-}): string {
+}, render: typeof layout = layout): string {
   const back = `<a class="button secondary" href="/account/vault/${encodeURIComponent(options.vault.id)}">${siteText("返回文件列表", "Back to files")}</a>`;
   let body = "";
   if (options.content.kind === "text") {
@@ -606,7 +606,7 @@ export function vaultFilePage(options: {
   } else {
     body = `<div class="card"><p>${siteText("这是二进制文件，网页暂不预览内容。", "This is a binary file and cannot be previewed here.")}</p></div>`;
   }
-  return layout(options.file.path, `
+  return render(options.file.path, `
     <p class="muted">${esc(options.vault.name)} · ${esc(formatBytes(options.file.size))} · ${esc(formatTime(options.file.updatedAt))}</p>
     <div class="row" style="margin-bottom:12px">${back}</div>
     ${body}

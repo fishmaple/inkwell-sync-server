@@ -713,3 +713,81 @@ test("vault browser initially hides only root config files and preserves attachm
   assert.match(html, /核心文件 5 · 配置文件 2/);
   assert.doesNotMatch(vaultFilesPage({ vault: { ...vault, encrypted: true }, files }), /data-file-row|show-config|book\.pdf/);
 });
+
+test("cumulative commits replace a single patch, reject stale writes and compact the same tip", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inkwell-live-"));
+  const policy = { checkpointBytes: 524288, inlineBytes: 0, deltaBytes: 128, deltaEdits: 3, deltaAgeMs: 86400000, snapshotBytes: 4096, verifyMs: 100, batchBytes: 4096 };
+  const config = testConfig(dir, { storage: { kind: "database" }, requireEncryption: false, syncPolicy: policy });
+  const db = await openDatabase(config);
+  const app = createApp({ config, db });
+  try {
+    const token = await devToken(app);
+    const { diffBytes, applyPatch } = await import("../shared/src/patch");
+    const { plainMac } = await import("../shared/src/crypto");
+    const fileId = "a".repeat(64);
+    const vault = "docs";
+    const url = "/api/v1/objects/" + fileId;
+    const base = "original".repeat(64);
+    const hash = (text: string) => plainMac(Buffer.from(text));
+    const baseMac = await hash(base);
+    const post = (path: string, data: unknown) => authed(app, token, "POST", "/api/v1/" + path, data);
+    assert.equal((await authed(app, token, "PUT", url, plainObject(vault, baseMac, base))).status, 200);
+    async function change(rev: number, before: string, after: string) {
+      const { contentCipher, ...meta } = plainObject(vault, await hash(after), after, rev);
+      const patchCipher = { v: 0, raw: bytesToBase64(diffBytes(Buffer.from(base), Buffer.from(after))) };
+      const body = { ...meta, blobBytes: 0, liveDelta: { baseMac, parentMac: await hash(before), patchCipher } };
+      const res = await post("objects/commit-batch", { commits: [{ fileId, body }] });
+      return (await res.json() as {results:{status:number}[]}).results[0].status;
+    }
+    assert.equal(await change(1, base, "x".repeat(200)), 428);
+    assert.equal(await change(1, base, base + "1"), 200);
+    assert.equal(await change(1, base, base + "2"), 409);
+    assert.equal(await change(2, base, base + "2"), 409);
+    policy.deltaAgeMs = 1;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(await change(2, base + "1", base + "2"), 428);
+    policy.deltaAgeMs = 86400000;
+    assert.equal(await change(2, base + "1", base + "2"), 200);
+    assert.equal(await change(3, base + "2", base + "3"), 428);
+    assert.equal((await post("deletions", { vault, ids: [fileId], localCount: 1, expected: { [fileId]: 1 } })).status, 409);
+    assert.equal((await post("urls", { vault, downloads: [fileId] })).status, 426);
+    const page = await post("urls", { vault, downloads: [fileId], cumulative: true });
+    const { downloads } = await page.json() as {downloads: {url:string; liveDelta:{patchCipher:{raw:string}; edits:number}}[]};
+    const delta = downloads[0].liveDelta;
+    assert.equal(delta.edits, 2);
+    const physical = await app.request(downloads[0].url);
+    const bytes = Buffer.from((await physical.json() as {raw:string}).raw, "base64");
+    assert.equal(bytes.toString(), base);
+    assert.equal(Buffer.from(applyPatch(bytes, Buffer.from(delta.patchCipher.raw,"base64"))).toString(), base + "2");
+    const account = (await db.findAccountByToken(token))!;
+    assert.deepEqual(await db.deleteObjects(account, [fileId], vault, { [fileId]: 3 }), [fileId]);
+    assert.deepEqual(await db.deltaHeads(account, vault), {});
+    assert.equal((await db.restoreTrash(account, fileId, vault))?.rev, 4);
+    assert.equal((await db.deltaHeads(account, vault))[fileId].edits, 2);
+    const original = (await db.findObject(account, fileId))!;
+    const cursor = await db.vaultCursor(account, vault);
+    const originalBody = await db.getBlob(account, fileId);
+    await assert.rejects(db.putObjectRevision(original, 4,
+      () => db.putBlob(account, fileId, "interrupted write"), false,
+      async () => { throw new Error("checkpoint failed"); },
+      { compact: true, atomicHistory: true }), /checkpoint failed/);
+    assert.equal(await db.vaultCursor(account, vault), cursor);
+    assert.equal((await db.findObject(account, fileId))?.rev, 4);
+    assert.equal(await db.getBlob(account, fileId), originalBody);
+    assert.equal((await db.deltaHeads(account, vault))[fileId].edits, 2);
+    const full = plainObject(vault, await hash(base + "2"), base + "2", 4);
+    const content = JSON.stringify(full.contentCipher);
+    const grant = await post("urls", { vault, uploads: [{fileId, parentRev: 4, bytes: content.length}] });
+    const {uploads} = await grant.json() as {uploads:{url:string}[]};
+    assert.ok((await app.request(uploads[0].url, {method:"PUT",body:content})).ok);
+    assert.equal((await post("objects/" + fileId + "/commit", { ...full, blobBytes: content.length, compact: true })).status, 200);
+    const tip = await authed(app, token, "GET", url);
+    assert.equal(tip.status, 200);
+    assert.deepEqual((await tip.json() as {contentCipher:unknown}).contentCipher, full.contentCipher);
+    assert.equal(await db.liveDelta(account, fileId), undefined);
+    assert.equal((await db.latestFileVersion(account, fileId))?.tipRev, 5);
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,7 @@
+import { authenticated, withAccount } from "./pool";
+import { metrics, observe, addBytes } from "./metrics";
 import { countFiles } from "../shared/src/counts";
+import { applyPatch } from "../shared/src/patch";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -24,7 +27,7 @@ import { accessPage, accountPage, adminPage, installPage, installPs1, installSh,
 import { findDemoNote, homePage, noteNotFoundPage, notePage, notesPage } from "../web/site";
 import { resolveSiteLang, SITE_LANG_COOKIE, siteLangCookie, withSiteLang } from "../web/i18n";
 import { createBlobStore } from "./storage";
-import { acceptServerUpload, directRequestValid, discardUpload, finishUpload, listTransferUrls, listVersionDownloads, serverDownload, serverVersionDownload, versionRequestValid } from "./urls";
+import { acceptServerUpload, directRequestValid, discardUpload, prepareUpload, stageBody, listTransferUrls, listVersionDownloads, serverDownload, serverVersionDownload, versionRequestValid } from "./urls";
 import { assertVersionId, forgetVersionBlobs, historyResponse, parseCheckpointUpload, parseHistoryOptions, parseRetentionBody, recordHistory, retentionFor, storeUploadedCheckpoint, toVersionInfo } from "./versions";
 import { completeOidcLogin, createOidcRequest } from "./oidc";
 import { clearCookieHeader, openSession, readCookie, sealSession, sessionCookieName, setCookieHeader } from "./session";
@@ -67,8 +70,11 @@ export interface AppDeps {
   db: SyncDb;
 }
 
-/** Closed-source add-ons attach here. Routes are registered after the built-in pages, so they cannot replace them. */
+/** Optional site integration. Existing add-on routes remain after built-in handlers. */
 export interface AppMount {
+  beforeRoutes?: (app: Hono, deps: AppDeps, signIn: (c: Context, accountId: string) => Promise<Response>) => void;
+  obsidianReturn?: typeof obsidianReturnPage;
+  vaultLayout?: Parameters<typeof vaultFilesPage>[1];
   nav?: readonly FrontendNavItem[];
   routes?: (app: Hono, deps: AppDeps) => void;
 }
@@ -77,10 +83,10 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   const { config, db } = deps;
   const blobs = createBlobStore(config, db);
   const app = new Hono();
-  let deviceStarts: number[] = [];
-  const pairingRedeems: number[] = [];
+
 
   app.use("*", async (c, next) => {
+    c.header("X-Request-ID", crypto.randomUUID());
     const resolved = resolveSiteLang({
       query: c.req.query("lang"),
       cookie: readCookie(c.req.header("cookie"), SITE_LANG_COOKIE),
@@ -89,12 +95,29 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (resolved.cache) {
       c.header("Set-Cookie", siteLangCookie(resolved.lang, isSecure(c)), { append: true });
     }
-    await withSiteLang(resolved.lang, () => withFrontendNav(mount?.nav ?? [], async () => {
-      await next();
-    }));
+    const start = Date.now();
+    await withAccount(sessionAccount(c), () => withSiteLang(resolved.lang, () =>
+      withFrontendNav(mount?.nav ?? [], next)));
+    observe("http " + c.req.method + " " + (c.req.routePath ?? "unknown") + " " + c.res.status, Date.now() - start);
     c.header("X-Content-Type-Options", "nosniff");
-    c.header("Referrer-Policy", "no-referrer");
+    if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
+  });
+
+  mount?.beforeRoutes?.(app, deps, (c, id) => finishLogin(c, id,
+    handoffFrom(c.req.query("return"), c.req.query("state"), undefined, c.req.query("vault"))));
+
+  app.get("/livez", c => c.json({ ok: true }));
+  app.get("/readyz", async c => {
+    try { await db.ping(); return c.json({ ok: true }); }
+    catch { return c.json({ ok: false }, 503); }
+  });
+  app.get("/metrics", async c => {
+    if (!config.adminKey || !safeEqual(c.req.header("authorization") ?? "", "Bearer " + config.adminKey)) {
+      return c.notFound();
+    }
+    c.header("Cache-Control", "no-store");
+    return c.json({ ...metrics(), pool: db.poolStats(), jobs: await db.jobs.stats(), cleanup: await db.cleanupStats() });
   });
 
   app.get("/favicon.png", (c) => iconResponse(c));
@@ -228,7 +251,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const state = String(form.state ?? "");
     const device = String(form.device ?? "");
     const vault = String(form.vault ?? "");
-    if (tooMany(pairingRedeems, 30, 5 * 60 * 1000)) {
+    if (await db.throttled("pairing-web", 30, 300000)) {
       return c.html(loginPage({
         oidc: Boolean(config.oidc),
         devLogin: config.allowDevLogin,
@@ -287,9 +310,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const code = normalizePairingCode(String(form.code ?? ""));
     const pairing = code ? await db.findPairingCode(code) : undefined;
     if (pairing) {
-      const removed = await db.deleteAccountData(pairing.accountId);
-      await db.enqueueBlobCleanup(pairing.accountId, "file", removed.fileIds);
-      await db.enqueueBlobCleanup(pairing.accountId, "version", removed.versionIds);
+      await db.deleteAccountData(pairing.accountId);
     }
     return c.redirect("/admin?notice=" + encodeURIComponent(pairing ? "配对码和账户数据已删除" : "配对码不存在"));
   });
@@ -411,7 +432,12 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   const pageAccount = async (c: Context): Promise<Account | null> => {
-    if (config.mode === "single") return hasAccess(c) ? db.ensureSingleAccount() : null;
+    if (config.mode === "single") {
+      if (!hasAccess(c)) return null;
+      const account = await db.ensureSingleAccount();
+      authenticated(account.id);
+      return account;
+    }
     const accountId = sessionAccount(c);
     return accountId ? (await db.findAccount(accountId)) ?? null : null;
   };
@@ -421,7 +447,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (!account) return config.mode === "single" ? c.html(accessPage()) : c.redirect("/login");
     const vault = (await db.listVaultStats(account.id)).find((item) => item.id === c.req.param("id"));
     if (!vault) return c.html(messagePage("Vault not found", "This vault does not belong to the signed-in account."), 404);
-    if (vault.encrypted) return c.html(vaultFilesPage({ vault, files: [] }));
+    if (vault.encrypted) return c.html(vaultFilesPage({ vault, files: [] }, mount?.vaultLayout));
     const files = (await db.listObjects(account.id, vault.name))
       .flatMap((row) => {
         const path = plainPath(row);
@@ -430,7 +456,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
           : [];
       })
       .sort((a, b) => a.path.localeCompare(b.path, "zh"));
-    return c.html(vaultFilesPage({ vault, files }));
+    return c.html(vaultFilesPage({ vault, files }, mount?.vaultLayout));
   });
 
   app.get("/account/vault/:id/file/:fileId", async (c) => {
@@ -451,7 +477,14 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (!path) return c.html(messagePage("File not found", "The file name cannot be read."), 404);
     let bytes: Uint8Array;
     try {
-      bytes = plainBytes(await blobs.get(account.id, fileId));
+      bytes = plainBytes(await blobs.get(account.id, await db.physicalId(account.id, fileId)));
+      const delta = await db.liveDelta(account.id, fileId);
+      if (delta) {
+        bytes = applyPatch(bytes, plainBytes(JSON.stringify(delta.patchCipher)), row.size);
+        if (bytes.length !== row.size || createHash("sha256").update(bytes).digest("hex") !== row.contentMac) {
+          throw new Error("Invalid reconstructed file");
+        }
+      }
     } catch {
       return c.html(messagePage("File not found", "The file body is missing from storage."), 404);
     }
@@ -465,7 +498,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       vault,
       file: { fileId, path, size: row.size, updatedAt: row.updatedAt },
       content,
-    }));
+    }, mount?.vaultLayout));
   });
 
   app.get("/pair", (c) => {
@@ -501,6 +534,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     oidc: Boolean(config.oidc),
     devLogin: config.allowDevLogin,
     batchSize: config.batchSize,
+    syncPolicy: config.syncPolicy,
   }));
 
   api.get("/bootstrap", async (c) => {
@@ -527,9 +561,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   api.post("/device/start", async (c) => {
     const now = Date.now();
-    deviceStarts = deviceStarts.filter((time) => now - time < 10 * 60 * 1000);
-    if (deviceStarts.length >= 100) throw new HttpError(429, "Too many login attempts. Try again later.");
-    deviceStarts.push(now);
+    if (await db.throttled("device", 100, 600000)) throw new HttpError(429, "Too many login attempts. Try again later.");
     const deviceCode = bytesToBase64Url(randomBytes(32));
     const expiresAt = now + DEVICE_TTL_MS;
     await db.createDeviceCode(deviceCode, expiresAt);
@@ -601,9 +633,13 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (!/^[0-9a-f-]{36}$/i.test(vaultId)) throw new HttpError(400, "Invalid vault id");
     const removed = await db.deleteVault(accountId, vaultId);
     if (!removed) throw new HttpError(404, "The remote vault does not exist");
-    await db.enqueueBlobCleanup(accountId, "file", removed.fileIds);
-    await db.enqueueBlobCleanup(accountId, "version", removed.versionIds);
     return c.json({ ok: true, deleted: removed.fileIds.length });
+  });
+
+  api.get("/delta-heads", async (c) => {
+    const { accountId } = await requireToken(c);
+    const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
+    return c.json({ heads: await db.deltaHeads(accountId, name), now: Date.now() });
   });
 
   api.get("/manifest", async (c) => {
@@ -612,8 +648,9 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const byId = await db.findVaultById(accountId, key);
     const name = byId?.name ?? (VAULT_NAME.test(key) ? key : "");
     if (!name) throw new HttpError(404, "The remote vault does not exist");
-    const files = (await db.listObjects(accountId, name)).map(toRemoteFile);
+    // A concurrent edit can be replayed, but must not be skipped by the next change request.
     const cursor = await db.vaultCursor(accountId, name);
+    const files = (await db.listObjects(accountId, name)).map(toRemoteFile);
     return c.json({ files, cursor });
   });
 
@@ -629,7 +666,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   api.post("/urls", async (c) => {
     const { accountId } = await requireToken(c);
-    const body = parseJson(await readBody(c, 1024 * 1024)) as { vault?: unknown; downloads?: unknown; uploads?: unknown };
+    const body = parseJson(await readBody(c, 1024 * 1024)) as { vault?: unknown; cumulative?: boolean; downloads?: unknown; uploads?: unknown };
     const vaultName = await vaultNameFromQuery(accountId, typeof body.vault === "string" ? body.vault : undefined);
     const started = Date.now();
     const downloads = stringList(body.downloads);
@@ -640,6 +677,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       accountId,
       vaultName,
       origin: publicOrigin(c),
+      cumulative: body.cumulative === true,
       downloads,
       uploads,
     });
@@ -657,11 +695,31 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (payload.encoding !== "e2ee" && await db.vaultEncrypted(accountId, vaultName)) {
       throw new HttpError(409, "This vault is encrypted and no longer accepts plaintext");
     }
-    const grant = await db.getUploadGrant(accountId, fileId);
-    if (!grant || grant.expiresAt <= Date.now()) throw new HttpError(400, "The upload URL has expired");
-    if (grant.bytes !== payload.blobBytes) throw new HttpError(400, "Uploaded object size does not match");
+    const options = commitBody as { liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
+    const live = options.liveDelta;
+    const policy = config.syncPolicy;
+    let delta;
+    if (live) {
+      if (!policy || payload.blobBytes !== 0 || !payload.parentRev || payload.renamed ||
+          !FILE_ID.test(live.baseMac) || !FILE_ID.test(live.parentMac)) throw new HttpError(400, "Invalid delta");
+      const patchCipher = parseCipher(live.patchCipher, config.requireEncryption);
+      const raw = patchCipher.v === 0 ? patchCipher.raw : patchCipher.ct;
+      const decoded = Buffer.from(raw, "base64");
+      const bytes = decoded.length - (patchCipher.v === 1 ? 16 : 0);
+      if (cipherEncoding(patchCipher) !== payload.encoding || bytes < 4 || decoded.toString("base64") !== raw ||
+          (patchCipher.v === 1 && Buffer.from(patchCipher.iv, "base64").length !== 12)) {
+        throw new HttpError(400, "Invalid patch envelope");
+      }
+      delta = { policy, bytes, patchCipher, baseMac: live.baseMac, parentMac: live.parentMac };
+    }
+    const grant = delta ? undefined : await db.getUploadGrant(accountId, fileId);
+    if (!delta) {
+      if (!grant || grant.expiresAt <= Date.now()) throw new HttpError(400, "The upload URL has expired");
+      if (grant.bytes !== payload.blobBytes) throw new HttpError(400, "Uploaded object size does not match");
+    }
     const room = await db.vaultRoom(accountId, vaultName, fileId, payload.size);
     if (room) throw new HttpError(413, room);
+    const publish = grant ? await prepareUpload(config, db, blobs, accountId, fileId, payload.encoding, grant, options.blobHash) : async () => {};
     const revisionStarted = Date.now();
     const result = await db.putObjectRevision({
       accountId,
@@ -673,17 +731,25 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: payload.size,
       mtime: payload.mtime,
       encoding: payload.encoding,
-    }, payload.parentRev ?? null, async () => {
-      await finishUpload(config, db, blobs, accountId, fileId, payload.encoding);
-    }, payload.renamed === true, recordHistory(db, blobs, history));
+    }, payload.parentRev ?? null, publish, payload.renamed === true, delta ? undefined : recordHistory(db, blobs, history), {
+      delta,
+      compact: options.compact === true,
+      expectedMac: options.parentMac,
+      atomicHistory: config.storage.kind === "database" || (config.storage.kind === "r2" &&
+        (grant?.kind === "server" || grant?.kind === "inline") && payload.blobBytes < (policy?.checkpointBytes ?? 0)),
+    });
+    observe(result.status === "conflict" ? "sync_conflict" : delta ? "sync_delta" : "sync_full");
+    if (result.status === "created" || result.status === "updated") {
+      addBytes(delta ? "delta" : "full", delta?.bytes ?? payload.blobBytes);
+    }
     logSlow("commit revision", Date.now() - revisionStarted, {
       fileId: fileId.slice(0, 12),
-      grant: grant.kind,
+      grant: grant?.kind ?? "delta",
       status: result.status,
       bytes: payload.blobBytes,
     });
     try {
-      await discardUpload(config, db, accountId, fileId);
+      if (grant) await discardUpload(config, db, accountId, fileId, grant);
     } catch {
       console.error("Failed to clear an upload slot");
     }
@@ -691,7 +757,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (result.status === "conflict") {
       logSlow("commit total", Date.now() - commitStarted, {
         fileId: fileId.slice(0, 12),
-        grant: grant.kind,
+        grant: grant?.kind ?? "delta",
         status: "conflict",
         bytes: payload.blobBytes,
       });
@@ -710,7 +776,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     await db.rememberVault(accountId, vaultName, payload.encoding === "e2ee");
     logSlow("commit total", Date.now() - commitStarted, {
       fileId: fileId.slice(0, 12),
-      grant: grant.kind,
+      grant: grant?.kind ?? "delta",
       status: result.status,
       bytes: payload.blobBytes,
     });
@@ -755,7 +821,10 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
           const result = await commitObject(accountId, fileId, record.body);
           return { fileId, ...result };
         } catch (error) {
-          if (error instanceof HttpError) return { fileId, status: error.status, body: { error: error.message } };
+          if (error instanceof HttpError) {
+            observe("commit_status_" + error.status);
+            return { fileId, status: error.status, body: { error: error.message } };
+          }
           console.error("Batch commit failed", error);
           return { fileId, status: 500, body: { error: "Internal server error" } };
         }
@@ -774,11 +843,12 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       accountId,
       fileId,
       c.req.query("exp") ?? "",
-      c.req.query("sig") ?? "",
+      c.req.query("sig") ?? "", Date.now(), c.req.query("upload") ?? "",
     )) {
       throw new HttpError(401, "The signed URL is invalid or expired");
     }
-    await acceptServerUpload(config, db, accountId, fileId, Buffer.from(await readBody(c)));
+    authenticated(accountId);
+    await acceptServerUpload(config, db, accountId, fileId, Buffer.from(await readBody(c)), c.req.query("upload") ?? "");
     return new Response(null, { status: 204 });
   });
 
@@ -795,6 +865,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     )) {
       throw new HttpError(401, "The signed URL is invalid or expired");
     }
+    authenticated(accountId);
     c.header("content-type", "application/json; charset=utf-8");
     c.header("cache-control", "no-store");
     return c.body(await serverDownload(blobs, accountId, fileId));
@@ -813,6 +884,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     )) {
       throw new HttpError(401, "The signed URL is invalid or expired");
     }
+    authenticated(accountId);
     c.header("content-type", "application/json; charset=utf-8");
     c.header("cache-control", "no-store");
     const version = await db.findFileVersion(accountId, versionId);
@@ -850,9 +922,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: payload.size,
       mtime: payload.mtime,
       encoding: payload.encoding,
-    }, payload.parentRev ?? null, async () => {
-      await blobs.put(accountId, fileId, JSON.stringify(payload.contentCipher));
-    }, payload.renamed === true, recordHistory(db, blobs, history));
+    }, payload.parentRev ?? null, await stageBody(config, db, blobs, accountId, fileId, JSON.stringify(payload.contentCipher)), payload.renamed === true, recordHistory(db, blobs, history));
     if (result.status !== "conflict") await forgetVersionBlobs(blobs, accountId, result.history.droppedVersionIds);
     if (result.status === "conflict") {
       const deleted = result.reason === "deleted";
@@ -883,10 +953,13 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const { accountId } = await requireToken(c);
     const row = await db.findObject(accountId, fileId);
     if (!row) throw new HttpError(404, "This file is not on the server");
-    const contentCipher = JSON.parse(await blobs.get(accountId, fileId)) as PayloadCipher;
+    const liveDelta = await db.liveDelta(accountId, fileId);
+    if (liveDelta && c.req.query("cumulative") !== "1") throw new HttpError(426, "Update Inkwell to read cumulative deltas");
+    const contentCipher = JSON.parse(await blobs.get(accountId, await db.physicalId(accountId, fileId))) as PayloadCipher;
     return c.json({
       vault: row.vaultName,
       pathCipher: JSON.parse(row.pathCipher) as PayloadCipher,
+      liveDelta,
       contentCipher,
       contentMac: row.contentMac,
       size: row.size,
@@ -897,9 +970,9 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   api.post("/deletions", async (c) => {
-    const raw = await readBody(c, 1024 * 1024);
+    const raw = await readBody(c, 2 * 1024 * 1024);
     const { accountId } = await requireToken(c);
-    const body = parseJson(raw) as { ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown };
+    const body = parseJson(raw) as { expected?: Record<string, number>; ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown };
     const vault = parseVaultName(typeof body.vault === "string" ? body.vault : undefined);
     if (!Array.isArray(body.ids) || body.ids.length > 10000 || body.ids.some((id) => typeof id !== "string" || !FILE_ID.test(id))) {
       throw new HttpError(400, "Invalid deletion list");
@@ -910,7 +983,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (body.localCount === 0 && body.clearUnnamed === true) {
       throw new HttpError(409, "The local vault is empty, so the server backup was not cleared");
     }
-    const removed = await db.deleteObjects(accountId, body.ids, vault);
+    const removed = await db.deleteObjects(accountId, body.ids, vault, body.expected);
     if (body.clearUnnamed === true && body.localCount > 0) {
       removed.push(...await db.deleteUnnamed(accountId));
     }
@@ -934,7 +1007,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   api.post("/pairing/redeem", async (c) => {
-    if (tooMany(pairingRedeems)) throw new HttpError(429, "Too many login attempts. Try again later.");
+    if (await db.throttled("pairing-api", 100, 600000)) throw new HttpError(429, "Too many login attempts. Try again later.");
     let body: { code?: unknown; secret?: unknown } = {};
     try {
       body = parseJson(await readBody(c, 8 * 1024)) as { code?: unknown; secret?: unknown };
@@ -1127,9 +1200,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: version.size,
       mtime: version.mtime,
       encoding: version.encoding,
-    }, parentRev, async () => {
-      await blobs.put(accountId, fileId, await blobs.getVersion(accountId, versionId));
-    }, false, recordHistory(db, blobs, { syncTrigger: "restore", kind: "checkpoint" }));
+    }, parentRev, await stageBody(config, db, blobs, accountId, fileId, await blobs.getVersion(accountId, versionId)), false, recordHistory(db, blobs, { syncTrigger: "restore", kind: "checkpoint" }));
     if (result.status !== "conflict") await forgetVersionBlobs(blobs, accountId, result.history.droppedVersionIds);
     if (result.status === "conflict") {
       const deleted = result.reason === "deleted";
@@ -1265,6 +1336,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
 
   app.onError((err, c) => {
     if (err instanceof HttpError) {
+      if (err.status === 503) c.header("Retry-After", "1");
       if (c.req.path.startsWith("/api/") || (c.req.header("accept") ?? "").includes("application/json")) {
         return jsonMessage(err.status, err.message);
       }
@@ -1345,7 +1417,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (back) {
       const code = bytesToBase64Url(randomBytes(32));
       await db.createLoginCode(code, accountId, back.state, Date.now() + 2 * 60 * 1000);
-      return c.html(obsidianReturnPage(code, back.state, back.vault));
+      return c.html((mount?.obsidianReturn ?? obsidianReturnPage)(code, back.state, back.vault));
     }
     let notice = "";
     if (handoff && DEVICE_CODE.test(handoff)) {
@@ -1384,6 +1456,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (!match?.[1]) throw new HttpError(401, "Log in before creating a pairing code");
     const accountId = await db.findAccountByToken(match[1]);
     if (!accountId) throw new HttpError(401, "The login expired. Log in again.");
+    authenticated(accountId);
     return accountId;
   }
 
@@ -1523,6 +1596,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (!match) throw new HttpError(401, "Log in from the plugin first");
     const accountId = await db.findAccountByToken(match[1] ?? "");
     if (!accountId) throw new HttpError(401, "The login expired. Log in again.");
+    authenticated(accountId);
     return { accountId };
   }
 
@@ -1950,15 +2024,7 @@ function accessCookie(token: string, secure: boolean): string {
   return parts.join("; ");
 }
 
-function tooMany(bucket: number[], limit = 100, windowMs = 10 * 60 * 1000): boolean {
-  const now = Date.now();
-  const fresh = bucket.filter((time) => now - time < windowMs);
-  bucket.length = 0;
-  bucket.push(...fresh);
-  if (fresh.length >= limit) return true;
-  bucket.push(now);
-  return false;
-}
+
 
 function normalizePairingCode(input: string): string | undefined {
   if (input.length > 40) return undefined;
@@ -1990,8 +2056,8 @@ function jsonMessage(status: number, message: string): Response {
   });
 }
 
-function errorStatus(status: number): 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 {
-  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 409 || status === 413 || status === 429) {
+function errorStatus(status: number): 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 503 {
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 409 || status === 413 || status === 429 || status === 503) {
     return status;
   }
   return 500;

@@ -1,6 +1,6 @@
 import type { AppConfig } from "./config";
 import type { SyncDb } from "./db";
-import { discardUpload } from "./urls";
+import { discardUpload, openR2 } from "./urls";
 import type { BlobStore } from "./storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -19,11 +19,7 @@ export async function sweepTrash(db: SyncDb, blobs: BlobStore): Promise<number> 
   for (const accountId of accounts) {
     const policy = await db.accountPolicy(accountId);
     const ids = await db.purgeTrash(accountId, Date.now() - policy.trashDays * DAY_MS, policy.trashMaxFiles);
-    for (const fileId of ids) {
-      await blobs.delete(accountId, fileId);
-      await db.deleteObjectHash(accountId, fileId);
-      removed += 1;
-    }
+    removed += ids.length;
   }
   return removed;
 }
@@ -32,14 +28,20 @@ export async function sweepBlobCleanup(
   db: SyncDb,
   blobs: BlobStore,
   limit = 100,
+  config?: AppConfig,
 ): Promise<number> {
   const rows = await db.listBlobCleanup(limit, Date.now());
   let deleted = 0;
   for (let offset = 0; offset < rows.length; offset += 10) {
     await Promise.all(rows.slice(offset, offset + 10).map(async (row) => {
       try {
-        if (row.kind === "version") await blobs.deleteVersion(row.accountId, row.keyId);
-        else await blobs.delete(row.accountId, row.keyId);
+        if (row.kind === "upload") {
+          if (!config) return;
+          await openR2(config)?.deleteStaging(row.accountId,row.keyId);
+          await db.deleteUploadBody(row.accountId,row.keyId);
+        } else if (row.kind === "version") await blobs.deleteVersion(row.accountId, row.keyId);
+        else if (row.kind === "file") await db.detachDeleted(row.accountId, row.keyId);
+        else if (!await db.referenced(row.accountId, row.keyId)) await blobs.delete(row.accountId, row.keyId);
         await db.completeBlobCleanup(row.accountId, row.kind, row.keyId);
         deleted++;
       } catch (error) {

@@ -50,6 +50,8 @@ export async function completeOidcLogin(config: OidcConfig, code: string, codeVe
   });
   const response = await fetch(discovery.token_endpoint, {
     method: "POST",
+    signal: AbortSignal.timeout(10000),
+    redirect: "error",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body,
   });
@@ -59,9 +61,13 @@ export async function completeOidcLogin(config: OidcConfig, code: string, codeVe
   }
   const jwks = createRemoteJWKSet(new URL(discovery.jwks_uri));
   const { payload } = await jwtVerify(json.id_token, jwks, {
-    issuer: discovery.issuer,
+    issuer: config.issuer,
+    requiredClaims: ["exp", "iat", "sub"],
     audience: config.clientId,
   });
+  if ((Array.isArray(payload.aud) && payload.aud.length > 1 || payload.azp !== undefined) && payload.azp !== config.clientId) {
+    throw new Error("SSO authorized party does not match");
+  }
   if (payload.nonce !== nonce) throw new Error("SSO nonce does not match");
   if (!payload.sub || !payload.iss) throw new Error("SSO identity is missing sub");
   const display = [payload.name, payload.preferred_username, payload.email, payload.sub].find((item) => typeof item === "string") as string;
@@ -71,11 +77,16 @@ export async function completeOidcLogin(config: OidcConfig, code: string, codeVe
 async function loadDiscovery(issuer: string): Promise<Discovery> {
   const cached = discoveryCache.get(issuer);
   if (cached) return cached;
-  const response = await fetch(`${issuer.replace(/\/$/, "")}/.well-known/openid-configuration`);
+  const response = await fetch(`${issuer.replace(/\/$/, "")}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10000) });
   if (!response.ok) throw new Error(`Could not read the SSO configuration (${response.status})`);
   const json = await response.json() as Partial<Discovery>;
   if (!json.issuer || !json.authorization_endpoint || !json.token_endpoint || !json.jwks_uri) {
     throw new Error("SSO configuration is incomplete");
+  }
+  if (json.issuer !== issuer) throw new Error("SSO issuer does not match");
+  if (new URL(issuer).protocol === "https:" &&
+      [json.authorization_endpoint, json.token_endpoint, json.jwks_uri].some(url => new URL(url).protocol !== "https:")) {
+    throw new Error("SSO endpoints must use HTTPS");
   }
   const discovery: Discovery = {
     issuer: json.issuer,

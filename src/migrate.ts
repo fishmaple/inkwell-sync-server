@@ -1,3 +1,6 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { Task } from "./jobs";
+import { observe } from "./metrics";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AppConfig, StorageConfig } from "./config";
@@ -168,5 +171,79 @@ function readMarker(path: string): LayoutMarker | null {
     return { kind: parsed.kind, inlineMaxBytes: Number(parsed.inlineMaxBytes) || 0 };
   } catch {
     return null;
+  }
+}
+
+// Work from live metadata, never from an unscoped bucket listing. A changed
+// limit invalidates the checkpoint; old references stay readable until CAS.
+export async function migrateInlinePage(db: SyncDb, remote: BlobStore, limit: number,
+  batch: number, checkpoint: string, valid: () => Promise<boolean> = async () => true) {
+  const prefix = String(limit) + "/";
+  const cursor = checkpoint.startsWith(prefix) ? checkpoint.slice(prefix.length) : "";
+  if (cursor === "done") return checkpoint;
+  const rows = await db.layoutPage(cursor, batch);
+  let last = cursor;
+  for (const row of rows) {
+    const account = row.account_id;
+    const file = row.file_id;
+    const source = row.physical_id ?? file;
+    last = account + ":" + file;
+    if (Number(row.pinned)) continue;
+    const local = await db.getBlob(account, source);
+    if (local !== undefined && storedBytes(local) < limit) continue;
+    if (local === undefined && Number(row.size) >= limit && !await db.liveDelta(account, file)) continue;
+    let body: string;
+    try {
+      body = local ?? await remote.get(account, source);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("no content")) {
+        observe("migration_missing");
+        continue;
+      }
+      throw error;
+    }
+    const inline = storedBytes(body) < limit;
+    if (inline === (local !== undefined)) continue;
+    const expected = await db.getObjectHash(account, file);
+    if (expected && createHash("sha256").update(body).digest("hex") !== expected) {
+      observe("migration_hash_mismatch");
+      throw new Error("Migration checksum mismatch");
+    }
+    const key = randomBytes(32).toString("hex");
+    if (!inline) {
+      await db.enqueueBlobCleanup(account, "physical", [key], 86400000);
+      await remote.put(account, key, body);
+      if (await remote.get(account, key) !== body) throw new Error("Migration verification failed");
+    }
+    if (!await valid()) throw new Error("Migration lease expired");
+    const moved = await db.switchLayout(account, file, Number(row.rev), source, key, inline ? body : undefined);
+    observe(moved ? "migration_moved" : "migration_conflict");
+  }
+  return prefix + (rows.length < batch ? "done" : last);
+}
+
+export function onlineMigration(config: AppConfig, db: SyncDb): Task | undefined {
+  const storage = config.storage;
+  if (storage.kind !== "r2" || config.jobs?.pause) return;
+  const remote = new R2Client(storage.endpoint, storage.bucket, storage);
+  return {
+    id: "inline-layout", delay: config.jobs?.interval ?? 1000,
+    run: job => migrateInlinePage(db, remote, storage.inlineMaxBytes, config.jobs?.batch ?? 20, job.cursor,
+      async () => !!await db.jobs.renew(job, config.jobs?.lease ?? 60000)),
+  };
+}
+
+// Changing providers requires the old provider to remain accessible. It is a
+// separate maintenance operation, not a threshold adjustment.
+export async function prepareLayout(config: AppConfig, db: SyncDb) {
+  if (config.cluster) return;
+  const path = join(config.dataDir, "blob-layout.json");
+  const previous = readMarker(path);
+  if ((previous && previous.kind !== config.storage.kind) ||
+      (!previous && config.storage.kind !== "file" && existsSync(join(config.dataDir, "blobs")))) {
+    await migrateBlobLayout(config, db);
+  } else if (!previous) {
+    writeFileSync(path, JSON.stringify({kind: config.storage.kind, inlineMaxBytes:
+      config.storage.kind === "r2" ? config.storage.inlineMaxBytes : 0}));
   }
 }

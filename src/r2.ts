@@ -1,3 +1,4 @@
+import { observe } from "./metrics";
 import { createHash, createHmac } from "node:crypto";
 import type { R2Config } from "./config";
 import { logSlow, perfLog } from "./perf";
@@ -166,6 +167,7 @@ export class R2Client {
       signal: AbortSignal.timeout(120000),
     });
     const length = Number(response.headers.get("content-length"));
+    observe("r2_HEAD_" + response.status, Date.now() - started);
     logSlow("r2 HEAD staging", Date.now() - started, { status: response.status, size: Number.isSafeInteger(length) ? length : undefined });
     if (response.status === 404) return undefined;
     if (!response.ok) throw new Error(`R2 head failed (${response.status})`);
@@ -173,14 +175,14 @@ export class R2Client {
     return length;
   }
 
-  async copyStaging(accountId: string, fileId: string): Promise<void> {
+  async copyStaging(accountId: string, fileId: string, destination = fileId): Promise<void> {
     const started = Date.now();
     const source = `/${this.bucket}/${stagingKey(accountId, fileId).split("/").map(encodeRfc3986).join("/")}`;
     const signed = signR2Request({
       method: "PUT",
       endpoint: this.endpoint,
       bucket: this.bucket,
-      key: blobKey(accountId, fileId),
+      key: blobKey(accountId, destination),
       body: Buffer.alloc(0),
       headers: { "x-amz-copy-source": source },
       accessKeyId: this.credentials.accessKeyId,
@@ -192,7 +194,7 @@ export class R2Client {
       body: new Uint8Array(0),
       signal: AbortSignal.timeout(120000),
     });
-    logSlow("r2 COPY staging", Date.now() - started, { status: response.status, fileId });
+    observe("r2_COPY_" + response.status, Date.now() - started);
     if (!response.ok) throw new Error(`R2 copy failed (${response.status})`);
   }
 
@@ -244,7 +246,8 @@ export class R2Client {
       signal: AbortSignal.timeout(120000),
     });
     const bodyBytes = new Uint8Array(await response.arrayBuffer());
-    logSlow(`r2 ${method} ${key || this.bucket}`, Date.now() - started, { status: response.status, bytes: bodyBytes.byteLength });
+    observe("r2_" + method + "_" + response.status, Date.now() - started);
+    logSlow(`r2 ${method}`, Date.now() - started, { status: response.status, bytes: bodyBytes.byteLength });
     return { ok: response.ok, status: response.status, body: bodyBytes };
   }
 }

@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { VersionDownload, VersionKind } from "../shared/src/history";
 import {
   MAX_BODY_BYTES,
@@ -27,6 +27,7 @@ export async function listTransferUrls(input: {
   accountId: string;
   vaultName: string;
   origin: string;
+  cumulative?: boolean;
   downloads: string[];
   uploads: { fileId: string; parentRev: number | null; bytes: number; sha256?: string; inline?: boolean }[];
   now?: number;
@@ -46,7 +47,10 @@ export async function listTransferUrls(input: {
     }
     const link = await downloadLink(input.config, input.db, input.accountId, fileId, input.origin, now);
     const sha256 = await input.db.getObjectHash(input.accountId, fileId);
+    const liveDelta = await input.db.liveDelta(input.accountId, fileId);
+    if (liveDelta && !input.cumulative) throw new HttpError(426, "Update Inkwell to read cumulative deltas");
     downloads.push({
+      liveDelta,
       ...link,
       pathCipher: JSON.parse(row.pathCipher) as PayloadCipher,
       contentMac: row.contentMac,
@@ -138,11 +142,12 @@ export function directRequestValid(
   expRaw: string,
   sig: string,
   now = Date.now(),
+  upload = "",
 ): boolean {
   if (!/^\d+$/.test(expRaw) || !/^[0-9a-f]{64}$/.test(sig)) return false;
   const exp = Number(expRaw);
   if (!Number.isSafeInteger(exp) || exp < now || exp > now + URL_TTL_MS + 5 * 60 * 1000) return false;
-  const expected = directSignature(secret, method, accountId, fileId, exp);
+  const expected = directSignature(secret, method, accountId, fileId + upload, exp);
   return timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
 }
 
@@ -176,16 +181,18 @@ export async function acceptServerUpload(
   accountId: string,
   fileId: string,
   body: Buffer,
+  uploadId: string,
   now = Date.now(),
 ): Promise<void> {
   const started = Date.now();
   const grant = await freshGrant(db, accountId, fileId, now);
+  if (grant.uploadId !== uploadId) throw new HttpError(409, "Upload replaced");
   if (grant.kind !== "server" && grant.kind !== "inline") throw new HttpError(400, "This upload URL does not accept a server body");
   if (body.byteLength !== grant.bytes) throw new HttpError(400, "Uploaded object size does not match");
   const text = body.toString("utf8");
   if (grant.sha256 && sha256Hex(text) !== grant.sha256) throw new HttpError(400, "Uploaded object hash does not match");
   parseStoredCipher(text, config.requireEncryption);
-  await db.putUploadBody(accountId, fileId, text);
+  await db.putUploadBody(accountId, uploadId || fileId, text);
   logSlow("direct PUT body", Date.now() - started, { fileId: fileId.slice(0, 12), bytes: grant.bytes });
 }
 
@@ -197,60 +204,64 @@ export async function serverDownload(blobs: BlobStore, accountId: string, fileId
   }
 }
 
-export async function finishUpload(
-  config: AppConfig,
-  db: SyncDb,
-  blobs: BlobStore,
-  accountId: string,
-  fileId: string,
-  encoding: Encoding,
-  now = Date.now(),
-): Promise<void> {
-  const started = Date.now();
-  const grant = await freshGrant(db, accountId, fileId, now);
-  if (grant.kind === "server" || grant.kind === "inline") {
-    const body = await db.getUploadBody(accountId, fileId);
-    if (body === undefined) throw new HttpError(400, "The upload has not arrived");
-    if (storedBytes(body) !== grant.bytes) throw new HttpError(400, "Uploaded object size does not match");
-    if (grant.sha256 && sha256Hex(body) !== grant.sha256) throw new HttpError(400, "Uploaded object hash does not match");
-    const cipher = parseStoredCipher(body, config.requireEncryption);
-    if ((cipher.v === 0 ? "plain" : "e2ee") !== encoding) {
-      throw new HttpError(400, "Ciphertext format does not match the encryption flag");
-    }
-    if (grant.kind === "inline") await blobs.putInline(accountId, fileId, body);
-    else await blobs.put(accountId, fileId, body);
-    if (grant.sha256) await db.setObjectHash(accountId, fileId, grant.sha256);
-    await db.deleteUploadBody(accountId, fileId);
-    logSlow("finish upload", Date.now() - started, { kind: grant.kind, fileId: fileId.slice(0, 12), bytes: grant.bytes });
-    return;
+type Grant = NonNullable<Awaited<ReturnType<SyncDb["getUploadGrant"]>>>;
+
+// External writes always target a fresh key. Only the returned SQL closure runs under the tip lock.
+export async function stageBody(config: AppConfig, db: SyncDb, blobs: BlobStore, account: string,
+  file: string, body: string, pinned = false) {
+  if (config.storage.kind === "database") return async () => db.putBlob(account, await db.physicalId(account, file), body);
+  const key = randomBytes(32).toString("hex");
+  const inline = config.storage.kind === "r2" && (pinned || storedBytes(body) < config.storage.inlineMaxBytes);
+  if (!inline) {
+    await db.enqueueBlobCleanup(account,"physical",[key],86400000);
+    await blobs.put(account,key,body);
   }
-  if (grant.kind === "r2-direct") {
-    if (grant.sha256) await db.setObjectHash(accountId, fileId, grant.sha256);
-    await db.deleteBlob(accountId, fileId);
-    logSlow("finish upload", Date.now() - started, { kind: "r2-direct", fileId: fileId.slice(0, 12), bytes: grant.bytes });
-    return;
-  }
-  const remote = openR2(config);
-  if (!remote) throw new HttpError(500, "R2 storage is not ready");
-  const size = await remote.stagingSize(accountId, fileId);
-  if (size === undefined) throw new HttpError(400, "The upload has not arrived");
-  if (size !== grant.bytes) throw new HttpError(400, "Uploaded object size does not match");
-  await remote.copyStaging(accountId, fileId);
-  if (grant.sha256) await db.setObjectHash(accountId, fileId, grant.sha256);
-  await db.deleteBlob(accountId, fileId);
-  logSlow("finish upload", Date.now() - started, { kind: "r2", fileId: fileId.slice(0, 12), bytes: grant.bytes });
+  return async () => {
+    if (inline) await db.putBlob(account,key,body);
+    await db.publishBlob(account,file,key,pinned);
+  };
 }
 
-export async function discardUpload(config: AppConfig, db: SyncDb, accountId: string, fileId: string): Promise<void> {
-  const started = Date.now();
-  const grant = await db.getUploadGrant(accountId, fileId);
-  if (grant?.kind === "r2") {
+export async function prepareUpload(config: AppConfig, db: SyncDb, blobs: BlobStore, account: string,
+  file: string, encoding: Encoding, grant: Grant, hash?: string) {
+  if (hash && grant.sha256 !== hash) throw new HttpError(409, "Upload grant changed");
+  const upload = grant.uploadId || file;
+  let publish: () => Promise<void>;
+  if (grant.kind === "server" || grant.kind === "inline") {
+    const body = await db.getUploadBody(account,upload);
+    if (body === undefined || storedBytes(body) !== grant.bytes) throw new HttpError(400, "Incomplete upload");
+    if (grant.sha256 && sha256Hex(body) !== grant.sha256) throw new HttpError(400, "Uploaded object hash does not match");
+    const cipher = parseStoredCipher(body,config.requireEncryption);
+    if ((cipher.v === 0 ? "plain" : "e2ee") !== encoding) throw new HttpError(400, "Invalid encoding");
+    publish = await stageBody(config,db,blobs,account,file,body,grant.kind === "inline");
+  } else {
     const remote = openR2(config);
-    if (remote) await remote.deleteStaging(accountId, fileId);
+    if (!remote || !grant.uploadId) throw new HttpError(409, "Request a new upload URL");
+    const key = randomBytes(32).toString("hex");
+    if (await remote.stagingSize(account,upload) !== grant.bytes) throw new HttpError(400, "Incomplete upload");
+    await db.enqueueBlobCleanup(account,"physical",[key],86400000);
+    await remote.copyStaging(account,upload,key);
+    publish = () => db.publishBlob(account,file,key);
   }
-  await db.deleteUploadGrant(accountId, fileId);
-  await db.deleteUploadBody(accountId, fileId);
-  logSlow("discard upload", Date.now() - started, { fileId: fileId.slice(0, 12), kind: grant?.kind });
+  return async () => {
+    if (grant.expiresAt <= Date.now() || !await db.consumeGrant(account,file,grant.uploadId)) {
+      throw new HttpError(409, "Upload grant changed");
+    }
+    await publish();
+    if (grant.sha256) await db.setObjectHash(account,file,grant.sha256);
+  };
+}
+
+export async function discardUpload(config: AppConfig, db: SyncDb, account: string, file: string, expected?: Grant) {
+  const grant = expected ?? await db.getUploadGrant(account,file);
+  if (!grant || (!expected && grant.expiresAt > Date.now())) return;
+  await db.consumeGrant(account,file,grant.uploadId);
+  const upload = grant.uploadId || file;
+  if (grant.kind === "r2" || (grant.uploadId && grant.kind === "r2-direct")) {
+    await openR2(config)?.deleteStaging(account,upload);
+  }
+  await db.deleteUploadBody(account,upload);
+  await db.completeBlobCleanup(account,"upload",upload);
 }
 
 async function downloadLink(
@@ -262,18 +273,19 @@ async function downloadLink(
   now: number,
 ): Promise<SignedTransfer> {
   const exp = now + URL_TTL_MS;
-  const inline = await db.getBlob(accountId, fileId);
+  const key = await db.physicalId(accountId,fileId);
+  const inline = await db.getBlob(accountId, key);
   const onR2 = config.storage.kind === "r2" && inline === undefined;
   if (onR2) {
     const remote = openR2(config);
     if (!remote) throw new HttpError(500, "R2 storage is not ready");
     return {
       fileId,
-      url: remote.presignDownload(accountId, fileId, Math.ceil(URL_TTL_MS / 1000)),
+      url: remote.presignDownload(accountId, key, Math.ceil(URL_TTL_MS / 1000)),
       expiresAt: exp,
     };
   }
-  return { fileId, url: serverUrl(config, origin, "GET", accountId, fileId, exp), expiresAt: exp };
+  return { fileId, url: serverUrl(config, origin, "GET", accountId, key, exp), expiresAt: exp };
 }
 
 async function uploadLink(
@@ -292,32 +304,24 @@ async function uploadLink(
   // The client marks small config files as inline so they stay in the database
   // even on R2-backed servers.
   const onR2 = !inline && config.storage.kind === "r2" && bytes >= config.storage.inlineMaxBytes;
-  // A brand-new object can be uploaded straight to its final key: there is no
-  // previous blob to protect, and skipping the staging copy removes two
-  // server -> R2 round trips from every commit.
-  const direct = onR2 && (await db.findObject(accountId, fileId)) === undefined;
-  await db.putUploadGrant(accountId, fileId, bytes, direct ? "r2-direct" : onR2 ? "r2" : inline ? "inline" : "server", exp, sha256);
+  const upload = await db.putUploadGrant(accountId, fileId, bytes, onR2 ? "r2" : inline ? "inline" : "server", exp, sha256);
   if (onR2) {
-    await db.deleteUploadBody(accountId, fileId);
     const remote = openR2(config);
     if (!remote) throw new HttpError(500, "R2 storage is not ready");
     const checksum = SIGN_R2_CHECKSUM && /^[0-9a-f]{64}$/.test(sha256)
       ? Buffer.from(sha256, "hex").toString("base64")
       : "";
-    logSlow("upload link", Date.now() - started, { kind: direct ? "r2-direct" : "r2", bytes });
+    logSlow("upload link", Date.now() - started, { kind: "r2", bytes });
     return {
       fileId,
-      url: direct
-        ? remote.presignDirectUpload(accountId, fileId, Math.ceil(URL_TTL_MS / 1000), checksum || undefined)
-        : remote.presignUpload(accountId, fileId, Math.ceil(URL_TTL_MS / 1000), checksum || undefined),
+      url: remote.presignUpload(accountId, upload, Math.ceil(URL_TTL_MS / 1000), checksum || undefined),
       expiresAt: exp,
       ...(checksum ? { headers: { "x-amz-checksum-sha256": checksum } } : {}),
     };
   }
-  const remote = openR2(config);
-  if (remote) await remote.deleteStaging(accountId, fileId);
+
   logSlow("upload link", Date.now() - started, { kind: inline ? "server-inline" : "server", bytes });
-  return { fileId, url: serverUrl(config, origin, "PUT", accountId, fileId, exp), expiresAt: exp };
+  return { fileId, url: serverUrl(config, origin, "PUT", accountId, fileId, exp, upload), expiresAt: exp };
 }
 
 function sha256Hex(text: string): string {
@@ -362,16 +366,16 @@ function versionSignature(secret: string, method: string, accountId: string, ver
   return createHmac("sha256", secret).update(`version\n${method.toUpperCase()}\n${accountId}\n${versionId}\n${exp}`).digest("hex");
 }
 
-function serverUrl(config: AppConfig, origin: string, method: string, accountId: string, fileId: string, exp: number): string {
-  const sig = directSignature(config.sessionSecret, method, accountId, fileId, exp);
-  return `${origin}/api/v1/direct/${accountId}/${fileId}?exp=${exp}&sig=${sig}`;
+function serverUrl(config: AppConfig, origin: string, method: string, accountId: string, fileId: string, exp: number, upload = ""): string {
+  const sig = directSignature(config.sessionSecret, method, accountId, fileId + upload, exp);
+  return `${origin}/api/v1/direct/${accountId}/${fileId}?exp=${exp}&sig=${sig}&upload=${upload}`;
 }
 
 function directSignature(secret: string, method: string, accountId: string, fileId: string, exp: number): string {
   return createHmac("sha256", secret).update(`${method.toUpperCase()}\n${accountId}\n${fileId}\n${exp}`).digest("hex");
 }
 
-async function freshGrant(db: SyncDb, accountId: string, fileId: string, now: number): Promise<{ bytes: number; kind: "server" | "inline" | "r2" | "r2-direct"; expiresAt: number; sha256: string }> {
+async function freshGrant(db: SyncDb, accountId: string, fileId: string, now: number): Promise<Grant> {
   const grant = await db.getUploadGrant(accountId, fileId);
   if (!grant || grant.expiresAt <= now) throw new HttpError(400, "The upload URL has expired");
   return grant;
@@ -397,7 +401,7 @@ function parseStoredCipher(text: string, requireEncryption: boolean): PayloadCip
   return { v: 1, iv: record.iv, ct: record.ct };
 }
 
-function openR2(config: AppConfig): R2Client | null {
+export function openR2(config: AppConfig): R2Client | null {
   if (config.storage.kind !== "r2") return null;
   const { accessKeyId, secretAccessKey, endpoint, bucket } = config.storage;
   if (!accessKeyId || !secretAccessKey) return null;

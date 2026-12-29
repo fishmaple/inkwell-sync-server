@@ -6,7 +6,9 @@ import { createApp, type AppMount } from "./app";
 import { loadConfig } from "./config";
 import { openDatabase } from "./db";
 import { sweepBlobCleanup, sweepExpiredUploads, sweepTrash } from "./maintenance";
-import { migrateBlobLayout } from "./migrate";
+import { startJobs } from "./jobs";
+import { enableMetrics } from "./metrics";
+import { onlineMigration, prepareLayout } from "./migrate";
 import { createBlobStore, prepareStorage } from "./storage";
 import { PERF_LOG_MS } from "./perf";
 
@@ -20,12 +22,13 @@ export async function startServer(options: { mount?: AppMount } = {}): Promise<v
   const admin = loadOrCreateAdminKey(config.dataDir, config.adminKey);
   config.adminKey = admin.key;
   const db = await openDatabase(config);
-  const moved = await migrateBlobLayout(config, db);
+  await prepareLayout(config, db);
+  enableMetrics();
   const blobs = createBlobStore(config, db);
   const app = createApp({ config, db }, options.mount);
 
-  if (admin.created) console.log(`Admin key: ${admin.key}`);
-  console.log("Admin page: /admin (admin key from the startup log or ADMIN_KEY)");
+  if (admin.created) console.log("Admin key written to the data directory");
+  console.log("Admin page: /admin (admin.key or ADMIN_KEY)");
   console.log(`Perf logs: operations slower than ${PERF_LOG_MS}ms`);
   if (config.mode === "single") {
     const account = await db.ensureSingleAccount();
@@ -34,41 +37,31 @@ export async function startServer(options: { mount?: AppMount } = {}): Promise<v
     console.log("Central mode. Users receive an account ID after login.");
   }
   const inline = config.storage.kind === "r2" ? `, inline under ${config.storage.inlineMaxBytes} bytes` : "";
-  console.log(`Database: ${config.database.kind}, storage: ${config.storage.kind}${inline}, moved ${moved} blobs, ${config.requireEncryption ? "encryption required" : "plaintext allowed"}`);
+  console.log(`Database: ${config.database.kind}, storage: ${config.storage.kind}${inline}, ${config.requireEncryption ? "encryption required" : "plaintext allowed"}`);
 
-  serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
+  const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
     const shown = info.address === "0.0.0.0" ? "127.0.0.1" : info.address;
     console.log(`Sync server listening at http://${shown}:${info.port}`);
     if (config.oidc) console.log("SSO is enabled");
     if (config.allowDevLogin) console.log("Developer login is enabled");
   });
 
-  const sweep = () => {
-    void sweepExpiredUploads(config, db).catch((error) => console.error("Upload cleanup failed", error));
-    void sweepTrash(db, blobs).catch((error) => console.error("Trash cleanup failed", error));
-  };
-  sweep();
-  const sweepTimer = setInterval(sweep, 10 * 60 * 1000);
-  sweepTimer.unref?.();
+  const migration = onlineMigration(config, db);
+  const drain = startJobs(db.jobs, [
+    { id: "uploads", delay: 600000, run: async () => { await sweepExpiredUploads(config, db); } },
+    { id: "trash", delay: 600000, run: async () => { await sweepTrash(db, blobs); } },
+    { id: "cleanup", delay: 10000, run: async () => { await sweepBlobCleanup(db, blobs, 100, config); } },
+    ...(migration ? [migration] : []),
+  ], config.jobs!);
 
-  let cleanupRunning = false;
-  const cleanup = () => {
-    if (cleanupRunning) return;
-    cleanupRunning = true;
-    void sweepBlobCleanup(db, blobs)
-      .then((deleted) => {
-        if (deleted > 0) console.log(`[cleanup] deleted ${deleted} object(s)`);
-      })
-      .catch((error) => console.error("Blob cleanup failed", error))
-      .finally(() => { cleanupRunning = false; });
-  };
-  cleanup();
-  const cleanupTimer = setInterval(cleanup, 10_000);
-  cleanupTimer.unref?.();
-
+  let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => {
-      void db.close().finally(() => process.exit(0));
+    process.on(signal, async () => {
+      if (stopping) return;
+      stopping = true;
+      const closed = new Promise<void>(resolve => server.close(() => resolve()));
+      await Promise.all([closed, drain()]);
+      await db.close();
     });
   }
 }
