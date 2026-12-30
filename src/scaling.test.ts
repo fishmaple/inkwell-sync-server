@@ -65,6 +65,10 @@ for (const [dialect,url] of [["sqlite","sqlite:"],["postgres",process.env.INK_TE
         {...input,contentMac:"v"+i},1,async () => {})));
       assert.deepEqual(results.map(r=>r.status).sort(), ["conflict","updated"]);
       assert.equal(await db.vaultCursor(a,"test"),2);
+      const past = await peer.timeline(a, "test", undefined, 1);
+      assert.equal(past.files?.[0].contentMac, "m");
+      await assert.rejects(peer.deleteObjects(a,[id],"test",{[id]:2},{confirmed:false,empty:false}), /Deletion paused/);
+      assert.equal((await db.findObject(a,id))?.rev,2);
       const code = crypto.randomUUID();
       await db.createLoginCode(code,a,"test",Date.now()+10000);
       const consumed = await Promise.all([db,peer].map(conn => conn.takeLoginCode(code,"test")));

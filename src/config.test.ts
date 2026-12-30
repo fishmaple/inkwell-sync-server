@@ -51,6 +51,7 @@ test("storage can be local files, the database, qiniu, or r2", () => {
 test("sync policy is loaded at startup and rejects invalid thresholds", () => {
   const env = { SESSION_SECRET: "temporary", DATA_DIR: process.cwd() };
   assert.deepEqual(loadConfig(env).syncPolicy, {
+    deleteLimit: 100, deletePercent: 20, deleteMin: 10, emptyWriteLimit: 10, overwriteLimit: 100,
     checkpointBytes: 524288, inlineBytes: 0, deltaBytes: 10240, deltaEdits: 100, deltaAgeMs: 86400000,
     snapshotBytes: 4194304, verifyMs: 300000, batchBytes: 8388608,
   });

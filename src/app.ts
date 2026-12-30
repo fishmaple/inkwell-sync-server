@@ -1,3 +1,4 @@
+import { downloadLink } from "./urls";
 import { authenticated, withAccount } from "./pool";
 import { metrics, observe, addBytes } from "./metrics";
 import { countFiles } from "../shared/src/counts";
@@ -639,7 +640,29 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   api.get("/delta-heads", async (c) => {
     const { accountId } = await requireToken(c);
     const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
-    return c.json({ heads: await db.deltaHeads(accountId, name), now: Date.now() });
+    const file = c.req.query("file");
+    if (file !== undefined && !FILE_ID.test(file)) throw new HttpError(400, "Invalid file ID");
+    return c.json({ heads: await db.deltaHeads(accountId, name, file), now: Date.now() });
+  });
+
+  api.get("/vaults/:vaultId/timeline", async c => {
+    const { accountId } = await requireToken(c);
+    const vault = await db.findVaultById(accountId, c.req.param("vaultId"));
+    if (!vault) throw new HttpError(404, "The remote vault does not exist");
+    c.header("cache-control", "private, no-store");
+    const id = c.req.query("trash");
+    if (id !== undefined) {
+      if (!FILE_ID.test(id)) throw new HttpError(400, "Invalid file ID");
+      const item = await db.trashItem(accountId, vault.name, id);
+      if (!item || await db.findObject(accountId, id)) throw new HttpError(404, "Trash item unavailable");
+      const link = await downloadLink(config, db, accountId, id, publicOrigin(c), Date.now());
+      return c.json({ ...item, ...link, liveDelta: await db.liveDelta(accountId, id) });
+    }
+    const at = c.req.query("at"), cursor = c.req.query("cursor");
+    if (at !== undefined && cursor !== undefined) throw new HttpError(400, "Specify either time or cursor");
+    return c.json(await db.timeline(accountId, vault.name,
+      at === undefined ? undefined : parseSince(at), cursor === undefined ? undefined : parseSince(cursor),
+      c.req.query("summary") === "1"));
   });
 
   api.get("/manifest", async (c) => {
@@ -695,11 +718,12 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (payload.encoding !== "e2ee" && await db.vaultEncrypted(accountId, vaultName)) {
       throw new HttpError(409, "This vault is encrypted and no longer accepts plaintext");
     }
-    const options = commitBody as { liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
+    const options = commitBody as { skipHistory?:boolean; liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
     const live = options.liveDelta;
     const policy = config.syncPolicy;
     let delta;
     if (live) {
+      if (options.skipHistory === true) throw new HttpError(400, "Full replacement required");
       if (!policy || payload.blobBytes !== 0 || !payload.parentRev || payload.renamed ||
           !FILE_ID.test(live.baseMac) || !FILE_ID.test(live.parentMac)) throw new HttpError(400, "Invalid delta");
       const patchCipher = parseCipher(live.patchCipher, config.requireEncryption);
@@ -731,7 +755,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: payload.size,
       mtime: payload.mtime,
       encoding: payload.encoding,
-    }, payload.parentRev ?? null, publish, payload.renamed === true, delta ? undefined : recordHistory(db, blobs, history), {
+    }, payload.parentRev ?? null, publish, payload.renamed === true, delta || options.skipHistory === true ? undefined : recordHistory(db, blobs, history), {
       delta,
       compact: options.compact === true,
       expectedMac: options.parentMac,
@@ -922,7 +946,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: payload.size,
       mtime: payload.mtime,
       encoding: payload.encoding,
-    }, payload.parentRev ?? null, await stageBody(config, db, blobs, accountId, fileId, JSON.stringify(payload.contentCipher)), payload.renamed === true, recordHistory(db, blobs, history));
+    }, payload.parentRev ?? null, await stageBody(config, db, blobs, accountId, fileId, JSON.stringify(payload.contentCipher)), payload.renamed === true, (objectBody as {skipHistory?:boolean}).skipHistory === true ? undefined : recordHistory(db, blobs, history));
     if (result.status !== "conflict") await forgetVersionBlobs(blobs, accountId, result.history.droppedVersionIds);
     if (result.status === "conflict") {
       const deleted = result.reason === "deleted";
@@ -972,7 +996,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   api.post("/deletions", async (c) => {
     const raw = await readBody(c, 2 * 1024 * 1024);
     const { accountId } = await requireToken(c);
-    const body = parseJson(raw) as { expected?: Record<string, number>; ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown };
+    const body = parseJson(raw) as { expected?: Record<string, number>; ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown; confirmed?: unknown };
     const vault = parseVaultName(typeof body.vault === "string" ? body.vault : undefined);
     if (!Array.isArray(body.ids) || body.ids.length > 10000 || body.ids.some((id) => typeof id !== "string" || !FILE_ID.test(id))) {
       throw new HttpError(400, "Invalid deletion list");
@@ -980,13 +1004,11 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (typeof body.localCount !== "number" || !Number.isInteger(body.localCount) || body.localCount < 0) {
       throw new HttpError(400, "Invalid local file count");
     }
-    if (body.localCount === 0 && body.clearUnnamed === true) {
-      throw new HttpError(409, "The local vault is empty, so the server backup was not cleared");
-    }
-    const removed = await db.deleteObjects(accountId, body.ids, vault, body.expected);
-    if (body.clearUnnamed === true && body.localCount > 0) {
-      removed.push(...await db.deleteUnnamed(accountId));
-    }
+    // Unscoped clearing cannot safely authorize a particular set of revisions.
+    if (body.clearUnnamed === true) throw new HttpError(409, "Select specific files for deletion");
+    const removed = await db.deleteObjects(accountId, [...new Set(body.ids)], vault, body.expected, {
+      policy: config.syncPolicy, confirmed: body.confirmed === true, empty: body.localCount === 0,
+    });
     return c.json({ deleted: removed.length });
   });
 
@@ -1115,7 +1137,15 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const { accountId } = await requireToken(c);
     const vaultName = await vaultNameFromQuery(accountId, c.req.query("vault"));
     const limit = parseLimit(c.req.query("limit"));
-    const versions = (await db.listFileVersions(accountId, fileId, vaultName, limit)).map(toVersionInfo);
+    const mac = c.req.query("contentMac");
+    const encoding = c.req.query("encoding");
+    if (mac !== undefined && (!FILE_ID.test(mac) || (encoding !== "plain" && encoding !== "e2ee"))) {
+      throw new HttpError(400, "Invalid history fingerprint or encoding");
+    }
+    const rows = mac && (encoding === "plain" || encoding === "e2ee")
+      ? await db.historyForContent(accountId,fileId,vaultName,mac,encoding)
+      : await db.listFileVersions(accountId, fileId, vaultName, limit);
+    const versions = rows.map(toVersionInfo);
     return c.json({
       fileId,
       retention: await retentionFor(db, accountId, fileId),

@@ -1,3 +1,5 @@
+import { timeline, trashItem } from "./timeline";
+import { bulkDelete } from "../shared/src/guard";
 import { Jobs, jobSchema } from "./jobs";
 import { observe } from "./metrics";
 import { validatePatch } from "../shared/src/patch";
@@ -6,8 +8,8 @@ import type { LiveDelta, SyncPolicy, DeltaHead } from "../shared/src/protocol";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logSlow } from "./perf";
 import { createHash } from "node:crypto";
-import { bytesToBase64Url, randomBytes } from "../shared/src/codec";
-import { emptyFlush, evaluateFlush, historyVersionsToDrop, type FlushWindow, type SyncTrigger, type VersionKind } from "../shared/src/history";
+import { bytesToHex, bytesToBase64Url, randomBytes } from "../shared/src/codec";
+import { AUTO_VERSION_LIMIT_DEFAULT, emptyFlush, evaluateFlush, historyVersionsToDrop, type FlushWindow, type SyncTrigger, type VersionKind } from "../shared/src/history";
 import type { AppConfig } from "./config";
 import { openMysql, openPostgres, openSqlite, type Queryable } from "./sql";
 
@@ -667,6 +669,14 @@ export class SyncDb {
     return Number(row?.seq ?? 0);
   }
 
+  timeline(account: string, vault: string, at?: number, cursor?: number, summary?: boolean) {
+    return timeline(this, this.sql, account, vault, at, cursor, summary);
+  }
+
+  trashItem(account: string, vault: string, id: string) {
+    return trashItem(this, this.sql, account, vault, id);
+  }
+
   async listChanges(accountId: string, vaultName: string, since: number, limit: number): Promise<{
     changes: ChangeRow[];
     cursor: number;
@@ -756,9 +766,19 @@ export class SyncDb {
   }
 
   async createVault(accountId: string, vaultName: string, encrypted: boolean): Promise<string | "duplicate"> {
-    const existing = await this.findVaultByName(accountId, vaultName);
-    if (existing) return "duplicate";
-    return this.rememberVault(accountId, vaultName, encrypted);
+    // A clone must own a new vault. A concurrent creator must never inherit
+    // the winner's id or change its encryption policy through rememberVault.
+    const id = crypto.randomUUID();
+    try {
+      await this.sql.run(
+        "INSERT INTO vault_policies (account_id, vault_name, encrypted, vault_id) VALUES (?, ?, ?, ?)",
+        [accountId, vaultName, encrypted ? 1 : 0, id],
+      );
+      return id;
+    } catch (error) {
+      if (isUniqueError(error)) return "duplicate";
+      throw error;
+    }
   }
 
   async vaultEncrypted(accountId: string, vaultName: string): Promise<boolean> {
@@ -828,11 +848,11 @@ export class SyncDb {
     }));
   }
 
-  async deltaHeads(account: string, vault: string): Promise<Record<string, DeltaHead>> {
+  async deltaHeads(account: string, vault: string, file?: string): Promise<Record<string, DeltaHead>> {
     const rows = await this.sql.all<{file_id:string; base_mac:string; edits:number; started_at:number; patch_bytes:number}>(
       `SELECT d.file_id,d.base_mac,d.edits,d.started_at,d.patch_bytes FROM live_deltas d
        JOIN objects o ON o.account_id=d.account_id AND o.file_id=d.file_id
-       WHERE d.account_id=? AND o.vault_name=?`, [account, vault]);
+       WHERE d.account_id=? AND o.vault_name=?${file ? " AND d.file_id=?" : ""}`, file ? [account, vault, file] : [account, vault]);
     return Object.fromEntries(rows.map(r => [r.file_id, {
       baseMac: r.base_mac, edits: Number(r.edits), startedAt: Number(r.started_at), bytes: Number(r.patch_bytes),
     }]));
@@ -843,6 +863,39 @@ export class SyncDb {
       "SELECT * FROM live_deltas WHERE account_id=? AND file_id=?", [account,id]);
     return row && { baseMac: row.base_mac, baseSize: Number(row.base_size), patchCipher: JSON.parse(row.patch_json) as LiveDelta["patchCipher"],
       edits: Number(row.edits), startedAt: Number(row.started_at) };
+  }
+
+  // A displaced cumulative patch is independently replayable on its original
+  // checkpoint. Archive only that patch, never a second copy of the base blob.
+  // A nonempty folded_into on an unsealed patch identifies its retention owner:
+  // this is historical data, not a pending delta to flush on the next compact.
+  private async archiveDelta(tip: ObjectRow, active: LiveDelta) {
+    const { accountId, fileId, vaultName, contentMac, encoding, mtime, size, pathCipher } = tip;
+    const base = await this.sql.get<{ version_id: string }>(`
+      SELECT version_id FROM file_versions
+      WHERE account_id=? AND file_id=? AND vault_name=? AND content_mac=? AND encoding=? AND kind='checkpoint'
+      ORDER BY tip_rev DESC LIMIT 1`, [accountId,fileId,vaultName,active.baseMac,encoding]);
+    if (!base) return;
+    const versionId = bytesToHex(randomBytes(32));
+    const patch = JSON.stringify(active.patchCipher);
+    await this.insertFileVersion({
+      accountId, versionId, fileId, vaultName, pathCipher, contentMac, size, mtime,
+      createdAt:tip.updatedAt, encoding, tipRev:tip.rev, syncTrigger:"auto",
+      kind:"delta", baseVersionId:base.version_id, sealed:false,
+      foldedInto:base.version_id, patchBytes:Buffer.byteLength(patch),
+    });
+    await this.putPatch(accountId, versionId, patch);
+    // Bound archived patch storage independently, including patches based on a
+    // manual checkpoint. Only the live patch participates in sync and compaction.
+    const keep = (await this.getRetention(accountId,fileId))?.autoLimit ?? AUTO_VERSION_LIMIT_DEFAULT;
+    const excess = await this.sql.all<{version_id:string}>(`
+      SELECT version_id FROM file_versions WHERE account_id=? AND file_id=?
+        AND kind='delta' AND sealed=0 AND folded_into<>''
+      ORDER BY created_at DESC, version_id DESC LIMIT 256 OFFSET ?`, [accountId,fileId,keep]);
+    for (const {version_id:id} of excess) {
+      await this.deletePatch(accountId,id);
+      await this.sql.run("DELETE FROM file_versions WHERE account_id=? AND version_id=?", [accountId,id]);
+    }
   }
 
   private async clearDelta(account: string, id: string) {
@@ -883,7 +936,7 @@ export class SyncDb {
             existing.vaultName !== row.vaultName)) {
           return { status: "conflict", reason: "parent_rev", current: existing };
         }
-        const active = (delta || compact) && existing ? await this.liveDelta(row.accountId, row.fileId) : undefined;
+        const active = existing ? await this.liveDelta(row.accountId, row.fileId) : undefined;
         if (delta) {
           if (!existing || existing.rev !== parentRev || existing.contentMac !== delta.parentMac ||
               existing.vaultName !== row.vaultName || existing.encoding !== row.encoding ||
@@ -950,6 +1003,9 @@ export class SyncDb {
             return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
           }
           await this.appendChange(moved, "upsert");
+          // The blob is still the base while a cumulative patch is active.
+          // Copying the base as a full version of the tip would corrupt history.
+          if (active) return { status:"updated", row:moved, history:noHistory() };
           return { status: "updated", row: moved, history: await saveHistory(moved) };
         }
         if (!existing) {
@@ -992,6 +1048,7 @@ export class SyncDb {
           return { status: "conflict", reason: current ? "parent_rev" : "deleted", current: current ?? null };
         }
         await this.appendChange(updated, "upsert");
+        if (active && existing.contentMac !== updated.contentMac) await this.archiveDelta(existing, active);
         await this.clearDelta(row.accountId, row.fileId);
         if (delta) {
           await this.sql.run(`INSERT INTO live_deltas
@@ -1028,13 +1085,26 @@ export class SyncDb {
     `, [row.accountId, row.fileId, row.vaultName, row.pathCipher, row.contentMac, row.size, row.mtime, row.updatedAt, row.encoding, row.rev, row.pathMac]);
   }
 
-  async deleteObjects(accountId: string, fileIds: string[], vaultName: string, expected?: Record<string, number>): Promise<string[]> {
+  async deleteObjects(accountId: string, fileIds: string[], vaultName: string, expected?: Record<string, number>,
+    guard?: { policy?: SyncPolicy; confirmed: boolean; empty: boolean }): Promise<string[]> {
     const removed: string[] = [];
     await this.transaction("deleteObjects", async () => {
+      if (guard && fileIds.length) {
+        if (this.dialect !== "sqlite") {
+          await this.sql.get("SELECT account_id FROM vault_policies WHERE account_id=? AND vault_name=? FOR UPDATE", [accountId, vaultName]);
+        }
+        const row = await this.sql.get<{n:number}>("SELECT COUNT(*) AS n FROM objects WHERE account_id=? AND vault_name=?", [accountId, vaultName]);
+        if ((guard.empty || bulkDelete(fileIds.length, Number(row?.n ?? 0), guard.policy)) &&
+            (!guard.confirmed || !expected || !fileIds.every(id => Number.isSafeInteger(expected[id])))) {
+          throw new HttpError(409, "Deletion paused. Review the file list and confirm against current revisions.");
+        }
+      }
       for (const fileId of [...fileIds].sort()) {
         const row = await this.lockTip(accountId, fileId);
+        if (expected && (!row || row.vaultName !== vaultName || expected[fileId] !== row.rev)) {
+          throw new HttpError(409, "Remote changed before deletion");
+        }
         if (!row || row.vaultName !== vaultName) continue;
-        if (expected && expected[fileId] !== row.rev) throw new HttpError(409, "Remote changed before deletion");
         await this.moveToTrash(row);
         await this.appendChange(row, "delete");
         await this.sql.run("DELETE FROM objects WHERE account_id = ? AND file_id = ?", [accountId, fileId]);
@@ -1170,6 +1240,12 @@ export class SyncDb {
     );
   }
 
+  async checkpointKeys(includeRemote: boolean): Promise<{ account_id:string; version_id:string }[]> {
+    // Only identifiers, never load a vault's history bodies into RAM at once.
+    return this.sql.all("SELECT account_id, version_id FROM version_blobs" +
+      (includeRemote ? " UNION SELECT account_id, version_id FROM file_versions WHERE kind='checkpoint'" : ""));
+  }
+
   async getVersionBlob(accountId: string, versionId: string): Promise<string | undefined> {
     const row = await this.sql.get<{ content: string | Buffer }>(
       "SELECT content FROM version_blobs WHERE account_id = ? AND version_id = ?",
@@ -1268,6 +1344,24 @@ export class SyncDb {
     return rows.map(mapVersion);
   }
 
+  // Find the requested snapshot even when it is outside the latest history page.
+  async historyForContent(accountId:string, fileId:string, vault:string, mac:string, encoding:Encoding) {
+    const target = await this.sql.get<VersionSqlRow>(`
+      SELECT ${VERSION_COLUMNS} FROM file_versions
+      WHERE account_id=? AND file_id=? AND vault_name=? AND content_mac=? AND encoding=? AND sealed=0
+      ORDER BY tip_rev DESC LIMIT 1`, [accountId,fileId,vault,mac,encoding]);
+    if (!target) return [];
+    const chain = [mapVersion(target)];
+    while (chain.at(-1)!.kind === "delta") {
+      const previous = chain.at(-1)!.baseVersionId;
+      if (!previous || chain.length >= 256 || chain.some(item => item.versionId === previous)) return [];
+      const base = await this.findFileVersion(accountId,previous);
+      if (!base || base.fileId !== fileId || base.vaultName !== vault || base.encoding !== encoding || base.sealed) return [];
+      chain.push(base);
+    }
+    return chain;
+  }
+
   async latestFileVersion(accountId: string, fileId: string): Promise<FileVersionRow | undefined> {
     const row = await this.sql.get<VersionSqlRow>(`
       SELECT ${VERSION_COLUMNS}
@@ -1322,7 +1416,7 @@ export class SyncDb {
   async listPendingDeltaStats(accountId: string, fileId: string): Promise<{ size: number; patchBytes: number; createdAt: number }[]> {
     const rows = await this.sql.all<{ size: number | string; patch_bytes: number | string | null; created_at: number | string }>(`
       SELECT size, patch_bytes, created_at FROM file_versions
-      WHERE account_id = ? AND file_id = ? AND kind = 'delta' AND sealed = 0
+      WHERE account_id = ? AND file_id = ? AND kind = 'delta' AND sealed = 0 AND folded_into = ''
     `, [accountId, fileId]);
     return rows.map((row) => ({
       size: Number(row.size),
@@ -1334,7 +1428,7 @@ export class SyncDb {
   async listUnsealedDeltas(accountId: string, vaultName: string): Promise<{ fileId: string; size: number; patchBytes: number; createdAt: number }[]> {
     const rows = await this.sql.all<{ file_id: string; size: number | string; patch_bytes: number | string | null; created_at: number | string }>(`
       SELECT file_id, size, patch_bytes, created_at FROM file_versions
-      WHERE account_id = ? AND vault_name = ? AND kind = 'delta' AND sealed = 0
+      WHERE account_id = ? AND vault_name = ? AND kind = 'delta' AND sealed = 0 AND folded_into = ''
     `, [accountId, vaultName]);
     return rows.map((row) => ({
       fileId: row.file_id,
@@ -1352,12 +1446,12 @@ export class SyncDb {
   async sealPendingDeltas(accountId: string, fileId: string, checkpointId: string, tipRev: number): Promise<void> {
     const rows = await this.sql.all<{ version_id: string }>(`
       SELECT version_id FROM file_versions
-      WHERE account_id = ? AND file_id = ? AND kind = 'delta' AND sealed = 0 AND tip_rev <= ?
+      WHERE account_id = ? AND file_id = ? AND kind = 'delta' AND sealed = 0 AND folded_into = '' AND tip_rev <= ?
     `, [accountId, fileId, tipRev]);
     if (rows.length === 0) return;
     await this.sql.run(`
       UPDATE file_versions SET sealed = 1, folded_into = ?
-      WHERE account_id = ? AND file_id = ? AND kind = 'delta' AND sealed = 0 AND tip_rev <= ?
+      WHERE account_id = ? AND file_id = ? AND kind = 'delta' AND sealed = 0 AND folded_into = '' AND tip_rev <= ?
     `, [checkpointId, accountId, fileId, tipRev]);
     for (const row of rows) await this.deletePatch(accountId, row.version_id);
   }
@@ -1382,6 +1476,12 @@ export class SyncDb {
       sealed: Number(row.sealed) === 1,
       foldedInto: row.folded_into ?? "",
     })), autoLimit);
+    const expired = new Set(drop);
+    for (const row of rows) {
+      if (row.kind === "delta" && row.folded_into && expired.has(row.folded_into) && !expired.has(row.version_id)) {
+        drop.push(row.version_id);
+      }
+    }
     for (const versionId of drop) {
       await this.deletePatch(accountId, versionId);
       await this.sql.run(
@@ -1440,6 +1540,7 @@ export class SyncDb {
     `, [accountId, vaultName]);
     const ids = rows.map((row) => row.version_id);
     await this.transaction("deletePlaintextVersions", async () => {
+      await this.sql.run("UPDATE changes SET event_path=NULL WHERE account_id=? AND vault_name=? AND encoding='plain'", [accountId,vaultName]);
       for (const versionId of ids) {
         await this.deletePatch(accountId, versionId);
         await this.sql.run(
@@ -1524,8 +1625,8 @@ export class SyncDb {
     const seq = await this.bumpCursor(row.accountId, row.vaultName);
     await this.sql.run(`
       INSERT INTO changes (
-        account_id, vault_name, seq, op, file_id, rev, content_mac, size, mtime, updated_at, encoding
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        account_id, vault_name, seq, op, file_id, rev, content_mac, size, mtime, updated_at, encoding, event_at, event_path
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       row.accountId,
       row.vaultName,
@@ -1538,6 +1639,8 @@ export class SyncDb {
       row.mtime,
       row.updatedAt,
       row.encoding,
+      Date.now(),
+      op === "upsert" ? row.pathCipher : null,
     ]);
   }
 
@@ -1858,6 +1961,8 @@ async function initialize(database: Queryable, config: AppConfig) {
     "ALTER TABLE vault_policies ADD COLUMN vault_id VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE objects ADD COLUMN rev BIGINT NOT NULL DEFAULT 1",
     ...versionColumnAlters(),
+    "ALTER TABLE changes ADD COLUMN event_at BIGINT",
+    "ALTER TABLE changes ADD COLUMN event_path TEXT",
     "ALTER TABLE upload_grants ADD COLUMN upload_id VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE objects ADD COLUMN path_mac VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE api_tokens ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0",

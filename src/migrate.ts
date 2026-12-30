@@ -7,7 +7,7 @@ import type { AppConfig, StorageConfig } from "./config";
 import { resolveR2 } from "./config";
 import type { SyncDb } from "./db";
 import { R2Client, resolveR2Credentials } from "./r2";
-import { QiniuBlobStore, storedBytes, type BlobStore } from "./storage";
+import { QiniuBlobStore, storedBytes, createBlobStore, HybridBlobStore, type BlobStore } from "./storage";
 
 interface LayoutMarker {
   kind: StorageConfig["kind"];
@@ -42,6 +42,9 @@ export async function migrateBlobLayout(config: AppConfig, db: SyncDb, remote?: 
     : await openLegacyR2(previous);
 
   let moved = 0;
+  if (previous?.kind !== target) {
+    moved += await moveCheckpoints(config, db, active, legacyR2, previous?.kind);
+  }
   if (!(same && target === "file")) {
     const files = listFileBlobs(config.dataDir);
     if (files.length > 0) console.log(`Moving ${files.length} file blobs to ${target}`);
@@ -76,6 +79,45 @@ export async function migrateBlobLayout(config: AppConfig, db: SyncDb, remote?: 
   }
 
   writeFileSync(markerPath, JSON.stringify({ kind: target, inlineMaxBytes: inlineMax }, null, 2));
+  return moved;
+}
+
+// History has its own namespace and is not covered by listBlobs/listFileBlobs.
+// Copy and verify it before moving tips. Keep the old copy for rollback. The
+// immutable version ID guarantees that a retry addresses the same checkpoint.
+async function moveCheckpoints(config: AppConfig, db: SyncDb, remote: RemoteStore | undefined,
+  legacy: RemoteStore | undefined, from?: StorageConfig["kind"]) {
+  const to = config.storage.kind;
+  const files = createBlobStore({ ...config, storage:{kind:"file"} }, db);
+  const target = config.storage.kind === "r2" && remote
+    ? new HybridBlobStore(db, remote, config.storage.inlineMaxBytes, config.syncPolicy?.checkpointBytes)
+    : remote ?? createBlobStore(config, db);
+  const keys = new Map<string, [string,string]>();
+  for (const {account_id,version_id} of await db.checkpointKeys(from === "r2" || from === "file")) {
+    keys.set(account_id + "/" + version_id, [account_id,version_id]);
+  }
+  const root = join(config.dataDir,"blobs");
+  if ((!from || from === "file") && existsSync(root)) {
+    for (const account of readdirSync(root)) {
+      if (!ACCOUNT_ID.test(account)) continue;
+      const dir = join(root,account,"history");
+      if (!existsSync(dir)) continue;
+      for (const id of readdirSync(dir)) {
+        if (FILE_ID.test(id)) keys.set(account + "/" + id,[account,id]);
+      }
+    }
+  }
+  let moved = 0;
+  for (const [account,id] of keys.values()) {
+    if (!ACCOUNT_ID.test(account) || !FILE_ID.test(id)) throw new Error("Invalid checkpoint identifier");
+    let body = await db.getVersionBlob(account,id);
+    if (body === undefined && from === "r2" && legacy) body = await legacy.getVersion(account,id);
+    if (body === undefined) body = await files.getVersion(account,id);
+    if (to === "database" && await db.getVersionBlob(account,id) === body) continue;
+    await target.putVersion(account,id,body);
+    if (await target.getVersion(account,id) !== body) throw new Error("History verification failed, layout not switched");
+    moved++;
+  }
   return moved;
 }
 

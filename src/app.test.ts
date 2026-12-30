@@ -103,11 +103,12 @@ test("logged-in users can see stats and upload without sending the key", async (
       ids: [fileId],
       localCount: 0,
     });
-    assert.equal(wiped.status, 200);
+    assert.equal(wiped.status, 409);
 
     const removed = await authed(app, apiToken, "POST", "/api/v1/deletions", {
       vault,
       ids: [fileId],
+      confirmed: true, expected: { [fileId]: manifest.files[0]!.rev },
       localCount: 3,
     });
     assert.equal(removed.status, 200);
@@ -441,8 +442,8 @@ test("the home page links to install, and a remote vault can be marked encrypted
     assert.doesNotMatch(sh, /urlretrieve/);
     const latest = await app.request("http://127.0.0.1/plugin/inkwell/latest");
     assert.equal(latest.status, 200);
-    assert.equal((await latest.text()).trim(), "0.4.0-beta");
-    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.0-beta/SHA256SUMS");
+    assert.equal((await latest.text()).trim(), "0.4.2-beta");
+    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.2-beta/SHA256SUMS");
     assert.equal(sums.status, 200);
     assert.match(await sums.text(), /[0-9a-f]{64}  main\.js/);
     const account = await app.request("http://127.0.0.1/install");
@@ -760,6 +761,13 @@ test("cumulative commits replace a single patch, reject stale writes and compact
     assert.equal(bytes.toString(), base);
     assert.equal(Buffer.from(applyPatch(bytes, Buffer.from(delta.patchCipher.raw,"base64"))).toString(), base + "2");
     const account = (await db.findAccountByToken(token))!;
+    const [archived, checkpoint] = await db.listFileVersions(account,fileId,vault,100);
+    assert.equal(archived.contentMac, await hash(base+"1"));
+    assert.equal(archived.baseVersionId, checkpoint.versionId);
+    assert.equal(archived.sealed, false);
+    assert.deepEqual(await db.listPendingDeltaStats(account,fileId), []);
+    const savedPatch = (await db.getPatch(account,archived.versionId))!;
+    assert.equal(Buffer.from(applyPatch(bytes, Buffer.from(JSON.parse(savedPatch).raw,"base64"))).toString(), base+"1");
     assert.deepEqual(await db.deleteObjects(account, [fileId], vault, { [fileId]: 3 }), [fileId]);
     assert.deepEqual(await db.deltaHeads(account, vault), {});
     assert.equal((await db.restoreTrash(account, fileId, vault))?.rev, 4);
@@ -786,8 +794,48 @@ test("cumulative commits replace a single patch, reject stale writes and compact
     assert.deepEqual((await tip.json() as {contentCipher:unknown}).contentCipher, full.contentCipher);
     assert.equal(await db.liveDelta(account, fileId), undefined);
     assert.equal((await db.latestFileVersion(account, fileId))?.tipRev, 5);
+    const history = await authed(app, token, "GET", "/api/v1/files/"+fileId+"/versions?vault="+vault+"&limit=1&encoding=plain&contentMac="+archived.contentMac);
+    assert.equal(history.status,200);
+    const pageVersions = await history.json() as {versions:{versionId:string}[]};
+    assert.deepEqual(pageVersions.versions.map(v=>v.versionId), [archived.versionId,checkpoint.versionId]);
+    assert.deepEqual(await db.historyForContent(account,fileId,"other",archived.contentMac,"plain"), []);
+    assert.equal(await db.getPatch(account,archived.versionId), savedPatch);
+    assert.equal((await db.findFileVersion(account,archived.versionId))?.sealed, false);
+    await db.dropExcessHistory(account,fileId,1);
+    assert.equal(await db.getPatch(account,archived.versionId), undefined);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("mass deletion requires an exact revision set and stale approval rolls the whole batch back", async t => {
+  const dir = mkdtempSync(join(tmpdir(),"inkwell-delete-"));
+  const config = testConfig(dir, {storage:{kind:"database"},requireEncryption:false});
+  const db = await openDatabase(config);
+  t.after(async () => { await db.close(); rmSync(dir,{recursive:true,force:true}); });
+  const app = createApp({config,db});
+  const token = await devToken(app);
+  const account = (await db.findAccountByToken(token))!;
+  const vault = "mass-delete";
+  const ids = Array.from({length:50},(_,i)=>(i+1).toString(16).padStart(64,"0"));
+  for (const id of ids) {
+    const res = await authed(app,token,"PUT","/api/v1/objects/"+id,plainObject(vault,id,id));
+    assert.equal(res.status,200);
+  }
+  const batch = ids.slice(0,10);
+  const remove = (confirmed:boolean, expected?:Record<string,number>) =>
+    authed(app,token,"POST","/api/v1/deletions",{vault,ids:batch,localCount:40,confirmed,expected});
+  const revisions = Object.fromEntries(batch.map(id=>[id,1]));
+  assert.equal((await remove(false,revisions)).status,409);
+  assert.equal((await remove(true)).status,409);
+  assert.equal((await remove(true,{...revisions,[batch[9]]:2})).status,409);
+  const missing = "f".repeat(64);
+  const absent = await authed(app,token,"POST","/api/v1/deletions",{
+    vault,ids:[...batch,missing],localCount:39,confirmed:true,expected:{...revisions,[missing]:1},
+  });
+  assert.equal(absent.status,409);
+  assert.equal((await db.listObjects(account,vault)).length,50);
+  assert.equal((await remove(true,revisions)).status,200);
+  assert.equal((await db.listObjects(account,vault)).length,40);
 });

@@ -1,0 +1,45 @@
+name: Beta compatibility
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  current-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    container: node:22-bookworm
+    # Ephemeral test databases on the job's isolated network. No ports published.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: inkwell_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd "pg_isready -U postgres -d inkwell_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: inkwell_test
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_ROOT_HOST: "%"
+        options: >-
+          --health-cmd "mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+        env:
+          INK_TEST_POSTGRES: postgres://postgres@postgres/inkwell_test
+          INK_TEST_MYSQL: mysql://root@mysql/inkwell_test
