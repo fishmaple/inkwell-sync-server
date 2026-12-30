@@ -5,3 +5,4 @@ dist/
 data/
 .deploy.local.env
 .DS_Store
+/docs/
