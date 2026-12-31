@@ -2,7 +2,7 @@
   "name": "inkwell-open-server",
   "description": "Open-source Inkwell server and web frontend. Proprietary features stay in business-server.",
   "private": true,
-  "version": "0.4.2-beta",
+  "version": "0.4.2-beta.1",
   "type": "module",
   "exports": {
     ".": "./src/lib.ts"

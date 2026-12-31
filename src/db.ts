@@ -677,19 +677,40 @@ export class SyncDb {
     return trashItem(this, this.sql, account, vault, id);
   }
 
-  async listChanges(accountId: string, vaultName: string, since: number, limit: number): Promise<{
+  // Poll by immutable ID. A deleted or foreign vault must never look like an empty one.
+  async checkVault(accountId: string, vaultId: string) {
+    const row = await this.sql.get<{
+      vault_name: string; encrypted: number; seq: number | string | null;
+      max_files: number; max_bytes: number; trash_days: number | null; trash_max_files: number | null;
+    }>(`SELECT v.vault_name, v.encrypted, v.max_files, v.max_bytes, c.seq, a.trash_days, a.trash_max_files
+        FROM vault_policies v
+        LEFT JOIN vault_cursors c ON c.account_id=v.account_id AND c.vault_name=v.vault_name
+        LEFT JOIN account_policies a ON a.account_id=v.account_id
+        WHERE v.account_id=? AND v.vault_id=?`, [accountId, vaultId]);
+    if (!row) return undefined;
+    return {
+      name: row.vault_name, encrypted: Number(row.encrypted) === 1, cursor: Number(row.seq ?? 0),
+      limits: {
+        trashDays: Number(row.trash_days ?? 30), trashMaxFiles: Number(row.trash_max_files ?? 200),
+        maxFiles: Number(row.max_files ?? 0), maxBytes: Number(row.max_bytes ?? 0),
+      },
+    };
+  }
+
+  async listChanges(accountId: string, vaultName: string, since: number, limit: number, snapshotHead?: number): Promise<{
     changes: ChangeRow[];
     cursor: number;
     more: boolean;
   }> {
-    const head = await this.vaultCursor(accountId, vaultName);
+    const head = snapshotHead ?? await this.vaultCursor(accountId, vaultName);
+    if (since >= head) return { changes: [], cursor: head, more: false };
     const rows = await this.sql.all<ChangeSqlRow>(`
       SELECT seq, op, file_id, rev, content_mac, size, mtime, updated_at, encoding
       FROM changes
-      WHERE account_id = ? AND vault_name = ? AND seq > ?
+      WHERE account_id = ? AND vault_name = ? AND seq > ? AND seq <= ?
       ORDER BY seq
       LIMIT ?
-    `, [accountId, vaultName, since, limit + 1]);
+    `, [accountId, vaultName, since, head, limit + 1]);
     const more = rows.length > limit;
     const page = more ? rows.slice(0, limit) : rows;
     const cursor = more ? Number(page[page.length - 1]?.seq ?? since) : head;
@@ -1760,8 +1781,8 @@ export class SyncDb {
     const vault = await this.findVaultById(accountId, vaultId);
     if (!vault) return false;
     await this.sql.run(
-      "UPDATE vault_policies SET max_files = ?, max_bytes = ? WHERE account_id = ? AND vault_name = ?",
-      [maxFiles, maxBytes, accountId, vault.name],
+      "UPDATE vault_policies SET max_files = ?, max_bytes = ? WHERE account_id = ? AND vault_name = ? AND (max_files <> ? OR max_bytes <> ?)",
+      [maxFiles, maxBytes, accountId, vault.name, maxFiles, maxBytes],
     );
     return true;
   }
@@ -1792,11 +1813,12 @@ export class SyncDb {
   }
 
   async setAccountPolicy(accountId: string, trashDays: number, trashMaxFiles: number): Promise<void> {
-    const existing = await this.sql.get<{ account_id: string }>(
-      "SELECT account_id FROM account_policies WHERE account_id = ?",
+    const existing = await this.sql.get<{ trash_days: number | string; trash_max_files: number | string }>(
+      "SELECT trash_days, trash_max_files FROM account_policies WHERE account_id = ?",
       [accountId],
     );
     if (existing) {
+      if (Number(existing.trash_days) === trashDays && Number(existing.trash_max_files) === trashMaxFiles) return;
       await this.sql.run(
         "UPDATE account_policies SET trash_days = ?, trash_max_files = ? WHERE account_id = ?",
         [trashDays, trashMaxFiles, accountId],
@@ -1982,6 +2004,19 @@ async function initialize(database: Queryable, config: AppConfig) {
       const code = (error as { code?: string }).code;
       if (code !== "42701" && code !== "ER_DUP_FIELDNAME" &&
           !(database.dialect === "sqlite" && /duplicate column name/i.test(String(error)))) throw error;
+    }
+  }
+  // Avoid scanning a vault's retained history on every background check.
+  const index = "idx_inkwell_pending_versions";
+  if (database.dialect !== "mysql" || !(await database.get(
+    "SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='file_versions' AND index_name=? LIMIT 1",
+    [index],
+  ))) {
+    try {
+      await database.exec(`CREATE INDEX ${database.dialect === "mysql" ? "" : "IF NOT EXISTS "}${index}
+        ON file_versions(account_id, vault_name, kind, sealed, folded_into)`);
+    } catch (error) {
+      if ((error as {code?:string}).code !== "ER_DUP_KEYNAME") throw error;
     }
   }
   await database.run("DELETE FROM pairing_codes WHERE secret_hash IS NULL OR secret_hash = ''");

@@ -73,6 +73,8 @@ export interface AppDeps {
 
 /** Optional site integration. Existing add-on routes remain after built-in handlers. */
 export interface AppMount {
+  /** Called once per HTTP response, including batches with multiple successful revisions. */
+  onResponse?: (c: Context, committed: boolean) => void;
   beforeRoutes?: (app: Hono, deps: AppDeps, signIn: (c: Context, accountId: string) => Promise<Response>) => void;
   obsidianReturn?: typeof obsidianReturnPage;
   vaultLayout?: Parameters<typeof vaultFilesPage>[1];
@@ -84,7 +86,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   const { config, db } = deps;
   const blobs = createBlobStore(config, db);
   const app = new Hono();
-
+  const committed = mount?.onResponse ? new WeakSet<Request>() : undefined;
 
   app.use("*", async (c, next) => {
     c.header("X-Request-ID", crypto.randomUUID());
@@ -100,6 +102,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     await withAccount(sessionAccount(c), () => withSiteLang(resolved.lang, () =>
       withFrontendNav(mount?.nav ?? [], next)));
     observe("http " + c.req.method + " " + (c.req.routePath ?? "unknown") + " " + c.res.status, Date.now() - start);
+    mount?.onResponse?.(c, committed?.has(c.req.raw) ?? false);
     c.header("X-Content-Type-Options", "nosniff");
     if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
@@ -678,13 +681,66 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   // `since` omitted or empty reads the change log from the beginning. It is not a snapshot of files that predate the log.
+  async function pendingFlushes(accountId: string, vaultName: string, trigger: "auto" | "manual") {
+    const grouped = new Map<string, { size: number; patchBytes: number; createdAt: number }[]>();
+    for (const row of await db.listUnsealedDeltas(accountId, vaultName)) {
+      const list = grouped.get(row.fileId);
+      const stat = { size: row.size, patchBytes: row.patchBytes, createdAt: row.createdAt };
+      if (list) list.push(stat);
+      else grouped.set(row.fileId, [stat]);
+    }
+    const files: {
+      fileId: string;
+      pendingCount: number;
+      pendingBytes: number;
+      earliest: number | null;
+      reason: string;
+    }[] = [];
+    const now = Date.now();
+    const limit = trigger === "manual" ? 20000 : 100;
+    for (const [fileId, pending] of grouped) {
+      const flush = flushReasonForSync(pending, now, trigger);
+      if (!flush.due || !flush.reason) continue;
+      files.push({
+        fileId,
+        pendingCount: flush.pendingCount,
+        pendingBytes: flush.pendingBytes,
+        earliest: flush.earliest,
+        reason: flush.reason,
+      });
+      if (files.length >= limit) break;
+    }
+    return files;
+  }
+
   api.get("/changes", async (c) => {
     const { accountId } = await requireToken(c);
-    const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
     const since = parseSince(c.req.query("since"));
     const limit = parseLimit(c.req.query("limit"));
+    c.header("Cache-Control", "private, no-store");
+    if (c.req.query("check") === "auto") {
+      const vaultId = c.req.query("vault") ?? "";
+      const vault = vaultId && await db.checkVault(accountId, vaultId);
+      if (!vault) throw new HttpError(404, "The remote vault does not exist");
+      if (!vault.encrypted && !hasAccess(c)) throw new HttpError(403, "Access token required");
+      const state = {
+        vaultId, vaultName: vault.name, encrypted: vault.encrypted, limits: vault.limits,
+        batchSize: config.batchSize, syncPolicy: config.syncPolicy, requireEncryption: config.requireEncryption,
+      };
+      // Every live patch update advances the cursor. Only send the full state
+      // on cache misses. Check time-based work even for an unchanged cursor.
+      const version = createHash("sha256").update(JSON.stringify([accountId, vault.cursor, state])).digest("hex");
+      const cached = c.req.query("known") === version;
+      const page = await db.listChanges(accountId, vault.name, since, limit, vault.cursor);
+      const heads = cached ? undefined : await db.deltaHeads(accountId, vault.name);
+      const flush = (await pendingFlushes(accountId, vault.name, "auto")).map(item => item.fileId);
+      return c.json({ since, ...page, check: {
+        version, now: Date.now(), flush, state: heads ? { ...state, heads } : undefined,
+      }});
+    }
+    const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
     const page = await db.listChanges(accountId, name, since, limit);
-    return c.json({ since, cursor: page.cursor, more: page.more, changes: page.changes });
+    return c.json({ since, ...page });
   });
 
   api.post("/urls", async (c) => {
@@ -708,7 +764,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.json(listed);
   });
 
-  async function commitObject(accountId: string, fileId: string, commitBody: unknown): Promise<{ status: number; body: unknown }> {
+  async function commitObject(request: Request, accountId: string, fileId: string, commitBody: unknown): Promise<{ status: number; body: unknown }> {
     const commitStarted = Date.now();
     const payload = parseCommitPayload(commitBody, config.requireEncryption);
     const history = parseHistoryOptions(commitBody, payload.encoding, config.requireEncryption);
@@ -764,6 +820,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     });
     observe(result.status === "conflict" ? "sync_conflict" : delta ? "sync_delta" : "sync_full");
     if (result.status === "created" || result.status === "updated") {
+      committed?.add(request);
       addBytes(delta ? "delta" : "full", delta?.bytes ?? payload.blobBytes);
     }
     logSlow("commit revision", Date.now() - revisionStarted, {
@@ -823,7 +880,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const fileId = c.req.param("fileId");
     if (!FILE_ID.test(fileId)) throw new HttpError(400, "Invalid file ID");
     const { accountId } = await requireToken(c);
-    const result = await commitObject(accountId, fileId, parseJson(await readBody(c)));
+    const result = await commitObject(c.req.raw, accountId, fileId, parseJson(await readBody(c)));
     return c.json(result.body as Record<string, unknown>, result.status as 200);
   });
 
@@ -842,7 +899,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
         const fileId = typeof record.fileId === "string" ? record.fileId : "";
         if (!FILE_ID.test(fileId)) return { fileId, status: 400, body: { error: "Invalid file ID" } };
         try {
-          const result = await commitObject(accountId, fileId, record.body);
+          const result = await commitObject(c.req.raw, accountId, fileId, record.body);
           return { fileId, ...result };
         } catch (error) {
           if (error instanceof HttpError) {
@@ -947,6 +1004,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       mtime: payload.mtime,
       encoding: payload.encoding,
     }, payload.parentRev ?? null, await stageBody(config, db, blobs, accountId, fileId, JSON.stringify(payload.contentCipher)), payload.renamed === true, (objectBody as {skipHistory?:boolean}).skipHistory === true ? undefined : recordHistory(db, blobs, history));
+    if (result.status === "created" || result.status === "updated") committed?.add(c.req.raw);
     if (result.status !== "conflict") await forgetVersionBlobs(blobs, accountId, result.history.droppedVersionIds);
     if (result.status === "conflict") {
       const deleted = result.reason === "deleted";
@@ -1313,34 +1371,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const vault = await db.findVaultById(accountId, vaultId);
     if (!vault) throw new HttpError(404, "The remote vault does not exist");
     const trigger = parseFlushTrigger(c.req.query("syncTrigger") ?? c.req.query("sync_trigger"));
-    const grouped = new Map<string, { size: number; patchBytes: number; createdAt: number }[]>();
-    for (const row of await db.listUnsealedDeltas(accountId, vault.name)) {
-      const list = grouped.get(row.fileId);
-      const stat = { size: row.size, patchBytes: row.patchBytes, createdAt: row.createdAt };
-      if (list) list.push(stat);
-      else grouped.set(row.fileId, [stat]);
-    }
-    const files: {
-      fileId: string;
-      pendingCount: number;
-      pendingBytes: number;
-      earliest: number | null;
-      reason: string;
-    }[] = [];
-    const now = Date.now();
-    const limit = trigger === "manual" ? 20000 : 100;
-    for (const [fileId, pending] of grouped) {
-      const flush = flushReasonForSync(pending, now, trigger);
-      if (!flush.due || !flush.reason) continue;
-      files.push({
-        fileId,
-        pendingCount: flush.pendingCount,
-        pendingBytes: flush.pendingBytes,
-        earliest: flush.earliest,
-        reason: flush.reason,
-      });
-      if (files.length >= limit) break;
-    }
+    const files = await pendingFlushes(accountId, vault.name, trigger);
     return c.json({ files });
   });
 
