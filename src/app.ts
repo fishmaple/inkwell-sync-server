@@ -16,6 +16,7 @@ import {
   MAX_FILE_BYTES,
   PROTOCOL_VERSION,
   type Encoding,
+  type EncryptionCommand,
   type ObjectPayload,
   type PayloadCipher,
   type RemoteFile,
@@ -631,6 +632,40 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.json(vault ?? { id: created, name, files: 0, bytes: 0, lastSyncAt: 0, encrypted: body.encrypted === true });
   });
 
+  api.get("/vaults/:vaultId/encryption", async c => {
+    const {accountId} = await requireToken(c);
+    c.header("Cache-Control","private, no-store");
+    const state = await db.encryptionState(accountId,c.req.param("vaultId"));
+    return c.json({...state, requireEncryption:config.requireEncryption});
+  });
+
+  api.post("/vaults/:vaultId/encryption", async c => {
+    const {accountId} = await requireToken(c);
+    const id = c.req.param("vaultId");
+    const input = parseJson(await readBody(c,8192)) as EncryptionCommand;
+    if (!input || !["encrypt","decrypt","finish","cancel-pending"].includes(input.action) ||
+        !Number.isSafeInteger(input.cursor) || input.cursor < 0 ||
+        Object.keys(input).some(k => !["action","cursor","proof","box"].includes(k))) {
+      throw new HttpError(400,"Invalid vault conversion");
+    }
+    if (input.box !== undefined) {
+      const b = input.box;
+      if (!b || b.v !== 1 || typeof b.salt !== "string" || typeof b.iv !== "string" ||
+          typeof b.ct !== "string" || typeof b.guard !== "string" || !FILE_ID.test(b.guard) ||
+          !/^[A-Za-z0-9+/]{22}==$/.test(b.salt) || !/^[A-Za-z0-9+/]{16}$/.test(b.iv) ||
+          !/^[A-Za-z0-9+/]{64,4094}={0,2}$/.test(b.ct) || Buffer.from(b.ct,"base64").toString("base64") !== b.ct ||
+          Object.keys(b).some(k => !["v","iv","ct","salt","guard"].includes(k))) {
+        throw new HttpError(400,"Invalid wrapped key");
+      }
+    }
+    if (input.action === "decrypt" || input.action === "cancel-pending" ||
+        (input.action === "finish" && (await db.encryptionState(accountId,id)).conversion === "decrypt")) {
+      if (config.requireEncryption || !hasAccess(c)) throw new HttpError(403,"Plaintext is not allowed");
+    }
+    c.header("Cache-Control","private, no-store");
+    return c.json(await db.changeEncryption(accountId,id,input));
+  });
+
   api.delete("/vaults/:vaultId", async (c) => {
     const { accountId } = await requireToken(c);
     const vaultId = c.req.param("vaultId").trim();
@@ -725,6 +760,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       if (!vault.encrypted && !hasAccess(c)) throw new HttpError(403, "Access token required");
       const state = {
         vaultId, vaultName: vault.name, encrypted: vault.encrypted, limits: vault.limits,
+        conversion: vault.conversion, keyTag: vault.keyTag,
         batchSize: config.batchSize, syncPolicy: config.syncPolicy, requireEncryption: config.requireEncryption,
       };
       // Every live patch update advances the cursor. Only send the full state
@@ -771,7 +807,11 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const named = payload.vaultId ? await db.findVaultById(accountId, payload.vaultId) : undefined;
     if (payload.vaultId && !named) throw new HttpError(404, "The remote vault does not exist");
     const vaultName = named?.name ?? payload.vault;
-    if (payload.encoding !== "e2ee" && await db.vaultEncrypted(accountId, vaultName)) {
+    const proof = (commitBody as ObjectPayload).conversionProof;
+    if (proof !== undefined && (typeof proof !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(proof) || !named)) {
+      throw new HttpError(400,"Invalid conversion authorization");
+    }
+    if (payload.encoding !== "e2ee" && !proof && await db.vaultEncrypted(accountId, vaultName)) {
       throw new HttpError(409, "This vault is encrypted and no longer accepts plaintext");
     }
     const options = commitBody as { skipHistory?:boolean; liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
@@ -815,6 +855,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       delta,
       compact: options.compact === true,
       expectedMac: options.parentMac,
+      conversionProof: proof,
       atomicHistory: config.storage.kind === "database" || (config.storage.kind === "r2" &&
         (grant?.kind === "server" || grant?.kind === "inline") && payload.blobBytes < (policy?.checkpointBytes ?? 0)),
     });

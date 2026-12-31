@@ -107,9 +107,6 @@ test("restore writes a new tip revision and plaintext wipe leaves ciphertext ver
     const blocked = await authed(app, token, "POST", `/api/v1/vaults/${earlyId}/plaintext-history`);
     assert.equal(blocked.status, 409);
 
-    const encrypted = await authed(app, token, "PUT", `/api/v1/objects/${OTHER}`, cipherObject("库", "cc".repeat(32), null));
-    assert.equal(encrypted.status, 200, await encrypted.clone().text());
-
     const listed = await authed(app, token, "GET", `/api/v1/files/${FILE}/versions?vault=${encodeURIComponent("库")}`);
     const versions = (await listed.json() as VersionListResponse).versions;
     const plainFirst = versions.find((version) => version.contentMac === "aa".repeat(32));
@@ -163,6 +160,14 @@ test("restore writes a new tip revision and plaintext wipe leaves ciphertext ver
     assert.equal(fetched.status, 200);
     assert.match(await fetched.text(), /"v":0/);
 
+    const encrypted = await authed(app, token, "PUT", `/api/v1/objects/${OTHER}`, cipherObject("库", "cc".repeat(32), null));
+    assert.equal(encrypted.status, 200, await encrypted.clone().text());
+
+    // A plaintext version must not silently switch a protected vault back.
+    const mixed = await authed(app, token, "POST", `/api/v1/files/${FILE}/versions/${plainFirst.versionId}/restore`, {
+      vaultId, parentRev: 3,
+    });
+    assert.equal(mixed.status,409);
     const wiped = await authed(app, token, "POST", `/api/v1/vaults/${vaultId}/plaintext-history`);
     assert.equal(wiped.status, 200, await wiped.clone().text());
     assert.ok((await wiped.json() as { deleted: number }).deleted >= 1);

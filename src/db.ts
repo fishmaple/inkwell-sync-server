@@ -4,7 +4,7 @@ import { Jobs, jobSchema } from "./jobs";
 import { observe } from "./metrics";
 import { validatePatch } from "../shared/src/patch";
 import { HttpError } from "./http-error";
-import type { LiveDelta, SyncPolicy, DeltaHead } from "../shared/src/protocol";
+import type { Conversion, EncryptionCommand, VaultKeyBox, LiveDelta, SyncPolicy, DeltaHead } from "../shared/src/protocol";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logSlow } from "./perf";
 import { createHash } from "node:crypto";
@@ -12,6 +12,11 @@ import { bytesToHex, bytesToBase64Url, randomBytes } from "../shared/src/codec";
 import { AUTO_VERSION_LIMIT_DEFAULT, emptyFlush, evaluateFlush, historyVersionsToDrop, type FlushWindow, type SyncTrigger, type VersionKind } from "../shared/src/history";
 import type { AppConfig } from "./config";
 import { openMysql, openPostgres, openSqlite, type Queryable } from "./sql";
+
+function validConversionProof(box: VaultKeyBox, proof?:string) {
+  return typeof proof === "string" && /^[A-Za-z0-9_-]{43}$/.test(proof) &&
+    createHash("sha256").update(proof).digest("hex") === box.guard;
+}
 
 export interface Account {
   id: string;
@@ -680,9 +685,9 @@ export class SyncDb {
   // Poll by immutable ID. A deleted or foreign vault must never look like an empty one.
   async checkVault(accountId: string, vaultId: string) {
     const row = await this.sql.get<{
-      vault_name: string; encrypted: number; seq: number | string | null;
+      vault_name: string; encrypted: number; converting: Conversion | ""; key_box: string | null; seq: number | string | null;
       max_files: number; max_bytes: number; trash_days: number | null; trash_max_files: number | null;
-    }>(`SELECT v.vault_name, v.encrypted, v.max_files, v.max_bytes, c.seq, a.trash_days, a.trash_max_files
+    }>(`SELECT v.vault_name, v.encrypted, v.key_box, v.converting, v.max_files, v.max_bytes, c.seq, a.trash_days, a.trash_max_files
         FROM vault_policies v
         LEFT JOIN vault_cursors c ON c.account_id=v.account_id AND c.vault_name=v.vault_name
         LEFT JOIN account_policies a ON a.account_id=v.account_id
@@ -690,6 +695,7 @@ export class SyncDb {
     if (!row) return undefined;
     return {
       name: row.vault_name, encrypted: Number(row.encrypted) === 1, cursor: Number(row.seq ?? 0),
+      conversion: row.converting, keyTag: row.key_box ? (JSON.parse(row.key_box) as VaultKeyBox).guard : undefined,
       limits: {
         trashDays: Number(row.trash_days ?? 30), trashMaxFiles: Number(row.trash_max_files ?? 200),
         maxFiles: Number(row.max_files ?? 0), maxBytes: Number(row.max_bytes ?? 0),
@@ -802,6 +808,70 @@ export class SyncDb {
     }
   }
 
+  async encryptionState(account: string, id: string, lock = false) {
+    const row = await this.sql.get<{vault_name:string; encrypted:number; key_box:string|null; converting:Conversion|""}>(
+      "SELECT vault_name, encrypted, key_box, converting FROM vault_policies WHERE account_id=? AND vault_id=?" +
+      (lock && this.dialect !== "sqlite" ? " FOR UPDATE" : ""), [account,id]);
+    if (!row) throw new HttpError(404,"The remote vault does not exist");
+    const args = [account, row.vault_name];
+    const cursor = await this.vaultCursor(account, row.vault_name);
+    const counts = await this.sql.get<{total:number; plain:number}>(
+      "SELECT COUNT(*) AS total, SUM(CASE WHEN encoding='plain' THEN 1 ELSE 0 END) AS plain FROM objects WHERE account_id=? AND vault_name=?", args);
+    const plain = Number(counts?.plain ?? 0);
+    const sealed = Number(counts?.total ?? 0) - plain;
+    const box: VaultKeyBox | null = row.key_box ? JSON.parse(row.key_box) : null;
+    const hasProtectedData = sealed > 0 || !!await this.sql.get(
+      "SELECT 1 FROM file_versions WHERE account_id=? AND vault_name=? AND encoding='e2ee' LIMIT 1", args) ||
+      !!await this.sql.get("SELECT 1 FROM trash WHERE account_id=? AND vault_name=? AND encoding='e2ee' LIMIT 1", args);
+    return { id, cursor, encrypted: !!Number(row.encrypted), conversion: row.converting, box, plain, sealed, hasProtectedData };
+  }
+
+  // Only metadata changes live inside the transaction. Clients transform each
+  // revision outside it. Keep the vault private until every file is converted.
+  async changeEncryption(account: string, id: string, command: EncryptionCommand) {
+    return this.transaction("changeEncryption", async () => {
+      const state = await this.encryptionState(account, id, true);
+      if (command.cursor !== state.cursor) throw new HttpError(409,"The vault has changed. Review it again.");
+      const {action, proof} = command;
+      let encrypted = state.encrypted;
+      let conversion = state.conversion;
+      let box = state.box;
+      if (action === "cancel-pending") {
+        if (!encrypted || conversion || box || state.hasProtectedData) throw new HttpError(409,"Protected data cannot be reset");
+        encrypted = false;
+      } else {
+        if (!box && action !== "finish" && command.box) box = command.box;
+        if (!box || !validConversionProof(box, proof)) throw new HttpError(403,"Unlock the vault before changing encryption");
+        if (action === "finish") {
+          if (!conversion || (conversion === "encrypt" ? state.plain : state.sealed)) {
+            throw new HttpError(409,"The conversion is incomplete");
+          }
+          encrypted = conversion === "encrypt";
+          conversion = "";
+        } else {
+          if (conversion || (action === "decrypt" && !encrypted) ||
+              (action === "encrypt" && encrypted && (state.box || state.hasProtectedData))) {
+            throw new HttpError(409,"The encryption state has changed");
+          }
+          if (action === "encrypt" && !state.box && state.hasProtectedData) throw new HttpError(409,"Existing protected data needs its original key");
+          conversion = (action === "encrypt" ? state.plain : state.sealed) ? action : "";
+          encrypted = !!conversion || action === "encrypt";
+        }
+      }
+      // Keep the wrapped key for older encrypted versions and trash after
+      // decryption. It cannot be replaced through this endpoint.
+      await this.sql.run("UPDATE vault_policies SET encrypted=?,converting=?,key_box=? WHERE account_id=? AND vault_id=?",
+        [encrypted ? 1 : 0, conversion, box ? JSON.stringify(box) : null, account, id]);
+      return {encrypted, conversion};
+    });
+  }
+
+  private async lockVaultPolicy(account: string, name: string) {
+    return this.sql.get<{encrypted:number; converting:string; key_box:string|null}>(
+      "SELECT encrypted, converting, key_box FROM vault_policies WHERE account_id=? AND vault_name=?" +
+      (this.dialect === "sqlite" ? "" : " FOR UPDATE"), [account,name]);
+  }
+
   async vaultEncrypted(accountId: string, vaultName: string): Promise<boolean> {
     const row = await this.sql.get<{ encrypted: number | string }>(
       "SELECT encrypted FROM vault_policies WHERE account_id = ? AND vault_name = ?",
@@ -827,14 +897,14 @@ export class SyncDb {
         if (!isUniqueError(error)) throw error;
         const existing = await this.findVaultByName(accountId, vaultName);
         if (!existing) throw error;
-        if (encrypted) await this.sql.run("UPDATE vault_policies SET encrypted=1 WHERE account_id=? AND vault_name=?", [accountId,vaultName]);
+        if (encrypted) await this.sql.run("UPDATE vault_policies SET encrypted=1 WHERE account_id=? AND vault_name=? AND key_box IS NULL", [accountId,vaultName]);
         return existing.id;
       }
     }
     const id = row.vault_id || await this.assignVaultId(accountId, vaultName);
     if (encrypted && Number(row.encrypted) !== 1) {
       await this.sql.run(
-        "UPDATE vault_policies SET encrypted = 1 WHERE account_id = ? AND vault_name = ?",
+        "UPDATE vault_policies SET encrypted = 1 WHERE account_id = ? AND vault_name = ? AND key_box IS NULL",
         [accountId, vaultName],
       );
     }
@@ -934,6 +1004,7 @@ export class SyncDb {
       compact?: boolean;
       expectedMac?: string;
       atomicHistory?: boolean;
+      conversionProof?: string;
     } = {},
   ): Promise<PutRevisionResult> {
     const { delta, compact, expectedMac } = options;
@@ -945,12 +1016,20 @@ export class SyncDb {
     };
     try {
       const result: PutRevisionResult = await this.transaction("putObjectRevision", async (): Promise<PutRevisionResult> => {
-        if (this.dialect !== "sqlite") {
-          await this.sql.get("SELECT account_id FROM vault_policies WHERE account_id=? AND vault_name=? FOR UPDATE",
-            [row.accountId, row.vaultName]);
-        }
+        const policy = await this.lockVaultPolicy(row.accountId,row.vaultName);
         const existing = await this.lockTip(row.accountId, row.fileId);
         if (existing && existing.vaultName !== row.vaultName) throw new HttpError(404, "File not found");
+        if (policy?.converting) {
+          const target = policy.converting === "encrypt" ? "e2ee" : "plain";
+          if (!policy.key_box || !validConversionProof(JSON.parse(policy.key_box),options.conversionProof) ||
+              delta || renamed || !existing || existing.rev !== parentRev || existing.encoding === target ||
+              row.encoding !== target || existing.size !== row.size || row.mtime !== existing.mtime) {
+            throw new HttpError(409,"Only the pending vault conversion may update these revisions");
+          }
+        } else if (options.conversionProof || (row.encoding === "plain" && Number(policy?.encrypted)) ||
+            (policy?.key_box && !Number(policy.encrypted) && row.encoding === "e2ee")) {
+          throw new HttpError(409,"The vault encryption mode changed");
+        }
         const room = await this.vaultRoom(row.accountId, row.vaultName, row.fileId, row.size);
         if (room) throw new HttpError(413, room);
         if (existing && expectedMac && (existing.contentMac !== expectedMac || existing.rev !== parentRev ||
@@ -1110,10 +1189,9 @@ export class SyncDb {
     guard?: { policy?: SyncPolicy; confirmed: boolean; empty: boolean }): Promise<string[]> {
     const removed: string[] = [];
     await this.transaction("deleteObjects", async () => {
+      const policy = await this.lockVaultPolicy(accountId,vaultName);
+      if (policy?.converting) throw new HttpError(409,"A vault conversion is in progress");
       if (guard && fileIds.length) {
-        if (this.dialect !== "sqlite") {
-          await this.sql.get("SELECT account_id FROM vault_policies WHERE account_id=? AND vault_name=? FOR UPDATE", [accountId, vaultName]);
-        }
         const row = await this.sql.get<{n:number}>("SELECT COUNT(*) AS n FROM objects WHERE account_id=? AND vault_name=?", [accountId, vaultName]);
         if ((guard.empty || bulkDelete(fileIds.length, Number(row?.n ?? 0), guard.policy)) &&
             (!guard.confirmed || !expected || !fileIds.every(id => Number.isSafeInteger(expected[id])))) {
@@ -1737,8 +1815,10 @@ export class SyncDb {
       pathMac: "",
     };
     return this.transaction("restoreTrash", async () => {
-      if (this.dialect !== "sqlite") await this.sql.get(
-        "SELECT account_id FROM vault_policies WHERE account_id=? AND vault_name=? FOR UPDATE", [accountId,vaultName]);
+      const policy = await this.lockVaultPolicy(accountId,vaultName);
+      if (policy?.converting || (policy?.key_box && !!Number(policy.encrypted) !== (restored.encoding === "e2ee"))) {
+        throw new HttpError(409,"Restore items only in their original encryption mode");
+      }
       if (await this.lockTip(accountId,fileId)) return undefined;
       const room = await this.vaultRoom(accountId,vaultName,fileId,restored.size);
       if (room) throw new HttpError(413,room);
@@ -1988,6 +2068,8 @@ async function initialize(database: Queryable, config: AppConfig) {
     "ALTER TABLE upload_grants ADD COLUMN upload_id VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE objects ADD COLUMN path_mac VARCHAR(64) NOT NULL DEFAULT ''",
     "ALTER TABLE api_tokens ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE vault_policies ADD COLUMN key_box TEXT",
+    "ALTER TABLE vault_policies ADD COLUMN converting VARCHAR(8) NOT NULL DEFAULT ''",
     "ALTER TABLE vault_policies ADD COLUMN max_files BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE vault_policies ADD COLUMN max_bytes BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE upload_grants ADD COLUMN sha256 VARCHAR(64) NOT NULL DEFAULT ''",

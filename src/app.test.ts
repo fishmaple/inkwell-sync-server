@@ -402,7 +402,7 @@ test("the home page links to install, and a remote vault can be marked encrypted
     else process.env.PLUGIN_DIR = previous;
   });
   process.env.PLUGIN_DIR = dir;
-  writeFileSync(join(dir, "manifest.json"), JSON.stringify({ id: "inkwell", version: "0.4.2-beta.1" }));
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify({ id: "inkwell", version: "0.4.2-beta.2" }));
   writeFileSync(join(dir, "main.js"), "export default {}");
   writeFileSync(join(dir, "styles.css"), "body {}");
   const db = await openDatabase(testConfig(dir, { requireEncryption: false }));
@@ -452,8 +452,8 @@ test("the home page links to install, and a remote vault can be marked encrypted
     assert.doesNotMatch(sh, /urlretrieve/);
     const latest = await app.request("http://127.0.0.1/plugin/inkwell/latest");
     assert.equal(latest.status, 200);
-    assert.equal((await latest.text()).trim(), "0.4.2-beta.1");
-    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.2-beta.1/SHA256SUMS");
+    assert.equal((await latest.text()).trim(), "0.4.2-beta.2");
+    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.2-beta.2/SHA256SUMS");
     assert.equal(sums.status, 200);
     assert.match(await sums.text(), /[0-9a-f]{64}  main\.js/);
     const account = await app.request("http://127.0.0.1/install");
@@ -916,4 +916,73 @@ test("automatic checks cache state per vault, page remote changes and deliver ag
   assert.deepEqual(due.check.flush,[fileId]);
   const legacy=await authed(app,token,"GET","/api/v1/changes?vault="+id+"&since=2");
   assert.equal((await legacy.json() as ChangesResponse).check,undefined);
+});
+
+test("vault encryption is owner-scoped, proof-gated and cannot publish an incomplete conversion",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-encryption-"));
+  const config=testConfig(dir,{requireEncryption:false,storage:{kind:"database"}});
+  const db=await openDatabase(config);
+  t.after(async()=>{await db.close();rmSync(dir,{recursive:true,force:true});});
+  const app=createApp({config,db});
+  const owner=await db.upsertAccount(crypto.randomUUID(),"Owner");
+  const other=await db.upsertAccount(crypto.randomUUID(),"Other");
+  const token=await db.issueToken(owner.id,60000);
+  const name="notes";
+  const id=await db.createVault(owner.id,name,false);
+  const path="/api/v1/vaults/"+id+"/encryption";
+  const {createHash,randomBytes}=await import("node:crypto");
+  const proof=randomBytes(32).toString("base64url");
+  const box={v:1,salt:randomBytes(16).toString("base64"),iv:randomBytes(12).toString("base64"),
+    ct:randomBytes(96).toString("base64"),guard:createHash("sha256").update(proof).digest("hex")};
+  const post=(body:unknown)=>authed(app,token,"POST",path,body);
+  assert.equal((await app.request(path)).status,401);
+  const foreign=await db.issueToken(other.id,60000);
+  assert.equal((await authed(app,foreign,"GET",path)).status,404);
+  assert.equal((await authed(app,foreign,"POST",path,{action:"encrypt",cursor:0,box,proof})).status,404);
+  assert.equal((await post({action:"encrypt",cursor:0,box,proof,password:"do not upload"})).status,400);
+  assert.equal((await post({action:"encrypt",cursor:0,box,proof:"x".repeat(43)})).status,403);
+  assert.equal((await db.encryptionState(owner.id,id)).encrypted,false);
+  const mac="c".repeat(64);
+  assert.equal((await authed(app,token,"PUT","/api/v1/objects/"+mac,plainObject(name,mac,"text"))).status,200);
+  assert.equal((await post({action:"encrypt",cursor:0,box,proof})).status,409);
+  assert.equal((await post({action:"encrypt",cursor:1,box,proof})).status,200);
+  const read=await authed(app,token,"GET",path);
+  assert.match(read.headers.get("cache-control")??"",/no-store/);
+  const state=await read.json() as import("../shared/src/protocol").EncryptionState;
+  assert.equal(state.encrypted,true);
+  assert.equal(state.conversion,"encrypt");
+  assert.equal(state.plain,1);
+  assert.deepEqual(state.box,box);
+  assert.ok(!JSON.stringify(state).includes(proof));
+  assert.equal((await post({action:"finish",cursor:1,proof})).status,409);
+  assert.equal((await post({action:"cancel-pending",cursor:1})).status,409);
+  assert.equal((await post({action:"decrypt",cursor:1,proof})).status,409);
+  await assert.rejects(db.deleteObjects(owner.id,[mac],name),/conversion/);
+  assert.equal((await db.listObjects(owner.id,name)).length,1);
+});
+
+test("an empty vault requires a valid unlock proof to disable encryption and honors required encryption",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-empty-"));
+  const config=testConfig(dir,{requireEncryption:false,storage:{kind:"database"}});
+  const db=await openDatabase(config);
+  t.after(async()=>{await db.close();rmSync(dir,{recursive:true,force:true});});
+  const app=createApp({config,db});
+  const owner=await db.upsertAccount(crypto.randomUUID(),"Owner");
+  const token=await db.issueToken(owner.id,60000);
+  const id=await db.createVault(owner.id,"empty",true);
+  const path="/api/v1/vaults/"+id+"/encryption";
+  const post=(body:object)=>authed(app,token,"POST",path,{cursor:0,...body});
+  const {createHash,randomBytes}=await import("node:crypto");
+  const proof=randomBytes(32).toString("base64url");
+  const box={v:1,salt:randomBytes(16).toString("base64"),iv:randomBytes(12).toString("base64"),
+    ct:randomBytes(96).toString("base64"),guard:createHash("sha256").update(proof).digest("hex")};
+  assert.equal((await post({action:"cancel-pending"})).status,200);
+  assert.equal((await post({action:"encrypt",box,proof})).status,200);
+  assert.equal((await post({action:"cancel-pending"})).status,409);
+  assert.equal((await post({action:"decrypt",proof:"b".repeat(43)})).status,403);
+  config.requireEncryption=true;
+  assert.equal((await post({action:"decrypt",proof})).status,403);
+  config.requireEncryption=false;
+  assert.equal((await post({action:"decrypt",proof})).status,200);
+  assert.equal((await db.encryptionState(owner.id,id)).encrypted,false);
 });
