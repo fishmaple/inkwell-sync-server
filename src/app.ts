@@ -1,3 +1,4 @@
+import { downloadLink } from "./urls";
 import { authenticated, withAccount } from "./pool";
 import { metrics, observe, addBytes } from "./metrics";
 import { countFiles } from "../shared/src/counts";
@@ -15,6 +16,7 @@ import {
   MAX_FILE_BYTES,
   PROTOCOL_VERSION,
   type Encoding,
+  type EncryptionCommand,
   type ObjectPayload,
   type PayloadCipher,
   type RemoteFile,
@@ -72,6 +74,8 @@ export interface AppDeps {
 
 /** Optional site integration. Existing add-on routes remain after built-in handlers. */
 export interface AppMount {
+  /** Called once per HTTP response, including batches with multiple successful revisions. */
+  onResponse?: (c: Context, committed: boolean) => void;
   beforeRoutes?: (app: Hono, deps: AppDeps, signIn: (c: Context, accountId: string) => Promise<Response>) => void;
   obsidianReturn?: typeof obsidianReturnPage;
   vaultLayout?: Parameters<typeof vaultFilesPage>[1];
@@ -83,7 +87,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   const { config, db } = deps;
   const blobs = createBlobStore(config, db);
   const app = new Hono();
-
+  const committed = mount?.onResponse ? new WeakSet<Request>() : undefined;
 
   app.use("*", async (c, next) => {
     c.header("X-Request-ID", crypto.randomUUID());
@@ -99,6 +103,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     await withAccount(sessionAccount(c), () => withSiteLang(resolved.lang, () =>
       withFrontendNav(mount?.nav ?? [], next)));
     observe("http " + c.req.method + " " + (c.req.routePath ?? "unknown") + " " + c.res.status, Date.now() - start);
+    mount?.onResponse?.(c, committed?.has(c.req.raw) ?? false);
     c.header("X-Content-Type-Options", "nosniff");
     if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
@@ -627,6 +632,40 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.json(vault ?? { id: created, name, files: 0, bytes: 0, lastSyncAt: 0, encrypted: body.encrypted === true });
   });
 
+  api.get("/vaults/:vaultId/encryption", async c => {
+    const {accountId} = await requireToken(c);
+    c.header("Cache-Control","private, no-store");
+    const state = await db.encryptionState(accountId,c.req.param("vaultId"));
+    return c.json({...state, requireEncryption:config.requireEncryption});
+  });
+
+  api.post("/vaults/:vaultId/encryption", async c => {
+    const {accountId} = await requireToken(c);
+    const id = c.req.param("vaultId");
+    const input = parseJson(await readBody(c,8192)) as EncryptionCommand;
+    if (!input || !["encrypt","decrypt","finish","cancel-pending"].includes(input.action) ||
+        !Number.isSafeInteger(input.cursor) || input.cursor < 0 ||
+        Object.keys(input).some(k => !["action","cursor","proof","box"].includes(k))) {
+      throw new HttpError(400,"Invalid vault conversion");
+    }
+    if (input.box !== undefined) {
+      const b = input.box;
+      if (!b || b.v !== 1 || typeof b.salt !== "string" || typeof b.iv !== "string" ||
+          typeof b.ct !== "string" || typeof b.guard !== "string" || !FILE_ID.test(b.guard) ||
+          !/^[A-Za-z0-9+/]{22}==$/.test(b.salt) || !/^[A-Za-z0-9+/]{16}$/.test(b.iv) ||
+          !/^[A-Za-z0-9+/]{64,4094}={0,2}$/.test(b.ct) || Buffer.from(b.ct,"base64").toString("base64") !== b.ct ||
+          Object.keys(b).some(k => !["v","iv","ct","salt","guard"].includes(k))) {
+        throw new HttpError(400,"Invalid wrapped key");
+      }
+    }
+    if (input.action === "decrypt" || input.action === "cancel-pending" ||
+        (input.action === "finish" && (await db.encryptionState(accountId,id)).conversion === "decrypt")) {
+      if (config.requireEncryption || !hasAccess(c)) throw new HttpError(403,"Plaintext is not allowed");
+    }
+    c.header("Cache-Control","private, no-store");
+    return c.json(await db.changeEncryption(accountId,id,input));
+  });
+
   api.delete("/vaults/:vaultId", async (c) => {
     const { accountId } = await requireToken(c);
     const vaultId = c.req.param("vaultId").trim();
@@ -639,7 +678,29 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   api.get("/delta-heads", async (c) => {
     const { accountId } = await requireToken(c);
     const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
-    return c.json({ heads: await db.deltaHeads(accountId, name), now: Date.now() });
+    const file = c.req.query("file");
+    if (file !== undefined && !FILE_ID.test(file)) throw new HttpError(400, "Invalid file ID");
+    return c.json({ heads: await db.deltaHeads(accountId, name, file), now: Date.now() });
+  });
+
+  api.get("/vaults/:vaultId/timeline", async c => {
+    const { accountId } = await requireToken(c);
+    const vault = await db.findVaultById(accountId, c.req.param("vaultId"));
+    if (!vault) throw new HttpError(404, "The remote vault does not exist");
+    c.header("cache-control", "private, no-store");
+    const id = c.req.query("trash");
+    if (id !== undefined) {
+      if (!FILE_ID.test(id)) throw new HttpError(400, "Invalid file ID");
+      const item = await db.trashItem(accountId, vault.name, id);
+      if (!item || await db.findObject(accountId, id)) throw new HttpError(404, "Trash item unavailable");
+      const link = await downloadLink(config, db, accountId, id, publicOrigin(c), Date.now());
+      return c.json({ ...item, ...link, liveDelta: await db.liveDelta(accountId, id) });
+    }
+    const at = c.req.query("at"), cursor = c.req.query("cursor");
+    if (at !== undefined && cursor !== undefined) throw new HttpError(400, "Specify either time or cursor");
+    return c.json(await db.timeline(accountId, vault.name,
+      at === undefined ? undefined : parseSince(at), cursor === undefined ? undefined : parseSince(cursor),
+      c.req.query("summary") === "1"));
   });
 
   api.get("/manifest", async (c) => {
@@ -655,13 +716,67 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   });
 
   // `since` omitted or empty reads the change log from the beginning. It is not a snapshot of files that predate the log.
+  async function pendingFlushes(accountId: string, vaultName: string, trigger: "auto" | "manual") {
+    const grouped = new Map<string, { size: number; patchBytes: number; createdAt: number }[]>();
+    for (const row of await db.listUnsealedDeltas(accountId, vaultName)) {
+      const list = grouped.get(row.fileId);
+      const stat = { size: row.size, patchBytes: row.patchBytes, createdAt: row.createdAt };
+      if (list) list.push(stat);
+      else grouped.set(row.fileId, [stat]);
+    }
+    const files: {
+      fileId: string;
+      pendingCount: number;
+      pendingBytes: number;
+      earliest: number | null;
+      reason: string;
+    }[] = [];
+    const now = Date.now();
+    const limit = trigger === "manual" ? 20000 : 100;
+    for (const [fileId, pending] of grouped) {
+      const flush = flushReasonForSync(pending, now, trigger);
+      if (!flush.due || !flush.reason) continue;
+      files.push({
+        fileId,
+        pendingCount: flush.pendingCount,
+        pendingBytes: flush.pendingBytes,
+        earliest: flush.earliest,
+        reason: flush.reason,
+      });
+      if (files.length >= limit) break;
+    }
+    return files;
+  }
+
   api.get("/changes", async (c) => {
     const { accountId } = await requireToken(c);
-    const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
     const since = parseSince(c.req.query("since"));
     const limit = parseLimit(c.req.query("limit"));
+    c.header("Cache-Control", "private, no-store");
+    if (c.req.query("check") === "auto") {
+      const vaultId = c.req.query("vault") ?? "";
+      const vault = vaultId && await db.checkVault(accountId, vaultId);
+      if (!vault) throw new HttpError(404, "The remote vault does not exist");
+      if (!vault.encrypted && !hasAccess(c)) throw new HttpError(403, "Access token required");
+      const state = {
+        vaultId, vaultName: vault.name, encrypted: vault.encrypted, limits: vault.limits,
+        conversion: vault.conversion, keyTag: vault.keyTag,
+        batchSize: config.batchSize, syncPolicy: config.syncPolicy, requireEncryption: config.requireEncryption,
+      };
+      // Every live patch update advances the cursor. Only send the full state
+      // on cache misses. Check time-based work even for an unchanged cursor.
+      const version = createHash("sha256").update(JSON.stringify([accountId, vault.cursor, state])).digest("hex");
+      const cached = c.req.query("known") === version;
+      const page = await db.listChanges(accountId, vault.name, since, limit, vault.cursor);
+      const heads = cached ? undefined : await db.deltaHeads(accountId, vault.name);
+      const flush = (await pendingFlushes(accountId, vault.name, "auto")).map(item => item.fileId);
+      return c.json({ since, ...page, check: {
+        version, now: Date.now(), flush, state: heads ? { ...state, heads } : undefined,
+      }});
+    }
+    const name = await vaultNameFromQuery(accountId, c.req.query("vault"));
     const page = await db.listChanges(accountId, name, since, limit);
-    return c.json({ since, cursor: page.cursor, more: page.more, changes: page.changes });
+    return c.json({ since, ...page });
   });
 
   api.post("/urls", async (c) => {
@@ -685,21 +800,26 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     return c.json(listed);
   });
 
-  async function commitObject(accountId: string, fileId: string, commitBody: unknown): Promise<{ status: number; body: unknown }> {
+  async function commitObject(request: Request, accountId: string, fileId: string, commitBody: unknown): Promise<{ status: number; body: unknown }> {
     const commitStarted = Date.now();
     const payload = parseCommitPayload(commitBody, config.requireEncryption);
     const history = parseHistoryOptions(commitBody, payload.encoding, config.requireEncryption);
     const named = payload.vaultId ? await db.findVaultById(accountId, payload.vaultId) : undefined;
     if (payload.vaultId && !named) throw new HttpError(404, "The remote vault does not exist");
     const vaultName = named?.name ?? payload.vault;
-    if (payload.encoding !== "e2ee" && await db.vaultEncrypted(accountId, vaultName)) {
+    const proof = (commitBody as ObjectPayload).conversionProof;
+    if (proof !== undefined && (typeof proof !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(proof) || !named)) {
+      throw new HttpError(400,"Invalid conversion authorization");
+    }
+    if (payload.encoding !== "e2ee" && !proof && await db.vaultEncrypted(accountId, vaultName)) {
       throw new HttpError(409, "This vault is encrypted and no longer accepts plaintext");
     }
-    const options = commitBody as { liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
+    const options = commitBody as { skipHistory?:boolean; liveDelta?: { patchCipher: unknown; baseMac: string; parentMac: string }; compact?: boolean; parentMac?: string; blobHash?: string };
     const live = options.liveDelta;
     const policy = config.syncPolicy;
     let delta;
     if (live) {
+      if (options.skipHistory === true) throw new HttpError(400, "Full replacement required");
       if (!policy || payload.blobBytes !== 0 || !payload.parentRev || payload.renamed ||
           !FILE_ID.test(live.baseMac) || !FILE_ID.test(live.parentMac)) throw new HttpError(400, "Invalid delta");
       const patchCipher = parseCipher(live.patchCipher, config.requireEncryption);
@@ -731,15 +851,17 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: payload.size,
       mtime: payload.mtime,
       encoding: payload.encoding,
-    }, payload.parentRev ?? null, publish, payload.renamed === true, delta ? undefined : recordHistory(db, blobs, history), {
+    }, payload.parentRev ?? null, publish, payload.renamed === true, delta || options.skipHistory === true ? undefined : recordHistory(db, blobs, history), {
       delta,
       compact: options.compact === true,
       expectedMac: options.parentMac,
+      conversionProof: proof,
       atomicHistory: config.storage.kind === "database" || (config.storage.kind === "r2" &&
         (grant?.kind === "server" || grant?.kind === "inline") && payload.blobBytes < (policy?.checkpointBytes ?? 0)),
     });
     observe(result.status === "conflict" ? "sync_conflict" : delta ? "sync_delta" : "sync_full");
     if (result.status === "created" || result.status === "updated") {
+      committed?.add(request);
       addBytes(delta ? "delta" : "full", delta?.bytes ?? payload.blobBytes);
     }
     logSlow("commit revision", Date.now() - revisionStarted, {
@@ -799,7 +921,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const fileId = c.req.param("fileId");
     if (!FILE_ID.test(fileId)) throw new HttpError(400, "Invalid file ID");
     const { accountId } = await requireToken(c);
-    const result = await commitObject(accountId, fileId, parseJson(await readBody(c)));
+    const result = await commitObject(c.req.raw, accountId, fileId, parseJson(await readBody(c)));
     return c.json(result.body as Record<string, unknown>, result.status as 200);
   });
 
@@ -818,7 +940,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
         const fileId = typeof record.fileId === "string" ? record.fileId : "";
         if (!FILE_ID.test(fileId)) return { fileId, status: 400, body: { error: "Invalid file ID" } };
         try {
-          const result = await commitObject(accountId, fileId, record.body);
+          const result = await commitObject(c.req.raw, accountId, fileId, record.body);
           return { fileId, ...result };
         } catch (error) {
           if (error instanceof HttpError) {
@@ -922,7 +1044,8 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
       size: payload.size,
       mtime: payload.mtime,
       encoding: payload.encoding,
-    }, payload.parentRev ?? null, await stageBody(config, db, blobs, accountId, fileId, JSON.stringify(payload.contentCipher)), payload.renamed === true, recordHistory(db, blobs, history));
+    }, payload.parentRev ?? null, await stageBody(config, db, blobs, accountId, fileId, JSON.stringify(payload.contentCipher)), payload.renamed === true, (objectBody as {skipHistory?:boolean}).skipHistory === true ? undefined : recordHistory(db, blobs, history));
+    if (result.status === "created" || result.status === "updated") committed?.add(c.req.raw);
     if (result.status !== "conflict") await forgetVersionBlobs(blobs, accountId, result.history.droppedVersionIds);
     if (result.status === "conflict") {
       const deleted = result.reason === "deleted";
@@ -972,7 +1095,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
   api.post("/deletions", async (c) => {
     const raw = await readBody(c, 2 * 1024 * 1024);
     const { accountId } = await requireToken(c);
-    const body = parseJson(raw) as { expected?: Record<string, number>; ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown };
+    const body = parseJson(raw) as { expected?: Record<string, number>; ids?: unknown; localCount?: unknown; vault?: unknown; clearUnnamed?: unknown; confirmed?: unknown };
     const vault = parseVaultName(typeof body.vault === "string" ? body.vault : undefined);
     if (!Array.isArray(body.ids) || body.ids.length > 10000 || body.ids.some((id) => typeof id !== "string" || !FILE_ID.test(id))) {
       throw new HttpError(400, "Invalid deletion list");
@@ -980,13 +1103,11 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     if (typeof body.localCount !== "number" || !Number.isInteger(body.localCount) || body.localCount < 0) {
       throw new HttpError(400, "Invalid local file count");
     }
-    if (body.localCount === 0 && body.clearUnnamed === true) {
-      throw new HttpError(409, "The local vault is empty, so the server backup was not cleared");
-    }
-    const removed = await db.deleteObjects(accountId, body.ids, vault, body.expected);
-    if (body.clearUnnamed === true && body.localCount > 0) {
-      removed.push(...await db.deleteUnnamed(accountId));
-    }
+    // Unscoped clearing cannot safely authorize a particular set of revisions.
+    if (body.clearUnnamed === true) throw new HttpError(409, "Select specific files for deletion");
+    const removed = await db.deleteObjects(accountId, [...new Set(body.ids)], vault, body.expected, {
+      policy: config.syncPolicy, confirmed: body.confirmed === true, empty: body.localCount === 0,
+    });
     return c.json({ deleted: removed.length });
   });
 
@@ -1115,7 +1236,15 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const { accountId } = await requireToken(c);
     const vaultName = await vaultNameFromQuery(accountId, c.req.query("vault"));
     const limit = parseLimit(c.req.query("limit"));
-    const versions = (await db.listFileVersions(accountId, fileId, vaultName, limit)).map(toVersionInfo);
+    const mac = c.req.query("contentMac");
+    const encoding = c.req.query("encoding");
+    if (mac !== undefined && (!FILE_ID.test(mac) || (encoding !== "plain" && encoding !== "e2ee"))) {
+      throw new HttpError(400, "Invalid history fingerprint or encoding");
+    }
+    const rows = mac && (encoding === "plain" || encoding === "e2ee")
+      ? await db.historyForContent(accountId,fileId,vaultName,mac,encoding)
+      : await db.listFileVersions(accountId, fileId, vaultName, limit);
+    const versions = rows.map(toVersionInfo);
     return c.json({
       fileId,
       retention: await retentionFor(db, accountId, fileId),
@@ -1283,34 +1412,7 @@ export function createApp(deps: AppDeps, mount?: AppMount): Hono {
     const vault = await db.findVaultById(accountId, vaultId);
     if (!vault) throw new HttpError(404, "The remote vault does not exist");
     const trigger = parseFlushTrigger(c.req.query("syncTrigger") ?? c.req.query("sync_trigger"));
-    const grouped = new Map<string, { size: number; patchBytes: number; createdAt: number }[]>();
-    for (const row of await db.listUnsealedDeltas(accountId, vault.name)) {
-      const list = grouped.get(row.fileId);
-      const stat = { size: row.size, patchBytes: row.patchBytes, createdAt: row.createdAt };
-      if (list) list.push(stat);
-      else grouped.set(row.fileId, [stat]);
-    }
-    const files: {
-      fileId: string;
-      pendingCount: number;
-      pendingBytes: number;
-      earliest: number | null;
-      reason: string;
-    }[] = [];
-    const now = Date.now();
-    const limit = trigger === "manual" ? 20000 : 100;
-    for (const [fileId, pending] of grouped) {
-      const flush = flushReasonForSync(pending, now, trigger);
-      if (!flush.due || !flush.reason) continue;
-      files.push({
-        fileId,
-        pendingCount: flush.pendingCount,
-        pendingBytes: flush.pendingBytes,
-        earliest: flush.earliest,
-        reason: flush.reason,
-      });
-      if (files.length >= limit) break;
-    }
+    const files = await pendingFlushes(accountId, vault.name, trigger);
     return c.json({ files });
   });
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -103,11 +103,12 @@ test("logged-in users can see stats and upload without sending the key", async (
       ids: [fileId],
       localCount: 0,
     });
-    assert.equal(wiped.status, 200);
+    assert.equal(wiped.status, 409);
 
     const removed = await authed(app, apiToken, "POST", "/api/v1/deletions", {
       vault,
       ids: [fileId],
+      confirmed: true, expected: { [fileId]: manifest.files[0]!.rev },
       localCount: 3,
     });
     assert.equal(removed.status, 200);
@@ -392,8 +393,18 @@ test("a plaintext vault accepts uploads until encryption is locked, and logout r
   }
 });
 
-test("the home page links to install, and a remote vault can be marked encrypted first", async () => {
+test("the home page links to install, and a remote vault can be marked encrypted first", async t => {
   const dir = mkdtempSync(join(tmpdir(), "inkwell-"));
+  // The open server can be tested without a built client in a sibling checkout.
+  const previous = process.env.PLUGIN_DIR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PLUGIN_DIR;
+    else process.env.PLUGIN_DIR = previous;
+  });
+  process.env.PLUGIN_DIR = dir;
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify({ id: "inkwell", version: "0.4.2-beta.2" }));
+  writeFileSync(join(dir, "main.js"), "export default {}");
+  writeFileSync(join(dir, "styles.css"), "body {}");
   const db = await openDatabase(testConfig(dir, { requireEncryption: false }));
   const app = createApp({ config: testConfig(dir, { requireEncryption: false }), db });
   try {
@@ -441,8 +452,8 @@ test("the home page links to install, and a remote vault can be marked encrypted
     assert.doesNotMatch(sh, /urlretrieve/);
     const latest = await app.request("http://127.0.0.1/plugin/inkwell/latest");
     assert.equal(latest.status, 200);
-    assert.equal((await latest.text()).trim(), "0.4.0-beta");
-    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.0-beta/SHA256SUMS");
+    assert.equal((await latest.text()).trim(), "0.4.2-beta.2");
+    const sums = await app.request("http://127.0.0.1/plugin/inkwell/0.4.2-beta.2/SHA256SUMS");
     assert.equal(sums.status, 200);
     assert.match(await sums.text(), /[0-9a-f]{64}  main\.js/);
     const account = await app.request("http://127.0.0.1/install");
@@ -760,6 +771,13 @@ test("cumulative commits replace a single patch, reject stale writes and compact
     assert.equal(bytes.toString(), base);
     assert.equal(Buffer.from(applyPatch(bytes, Buffer.from(delta.patchCipher.raw,"base64"))).toString(), base + "2");
     const account = (await db.findAccountByToken(token))!;
+    const [archived, checkpoint] = await db.listFileVersions(account,fileId,vault,100);
+    assert.equal(archived.contentMac, await hash(base+"1"));
+    assert.equal(archived.baseVersionId, checkpoint.versionId);
+    assert.equal(archived.sealed, false);
+    assert.deepEqual(await db.listPendingDeltaStats(account,fileId), []);
+    const savedPatch = (await db.getPatch(account,archived.versionId))!;
+    assert.equal(Buffer.from(applyPatch(bytes, Buffer.from(JSON.parse(savedPatch).raw,"base64"))).toString(), base+"1");
     assert.deepEqual(await db.deleteObjects(account, [fileId], vault, { [fileId]: 3 }), [fileId]);
     assert.deepEqual(await db.deltaHeads(account, vault), {});
     assert.equal((await db.restoreTrash(account, fileId, vault))?.rev, 4);
@@ -786,8 +804,185 @@ test("cumulative commits replace a single patch, reject stale writes and compact
     assert.deepEqual((await tip.json() as {contentCipher:unknown}).contentCipher, full.contentCipher);
     assert.equal(await db.liveDelta(account, fileId), undefined);
     assert.equal((await db.latestFileVersion(account, fileId))?.tipRev, 5);
+    const history = await authed(app, token, "GET", "/api/v1/files/"+fileId+"/versions?vault="+vault+"&limit=1&encoding=plain&contentMac="+archived.contentMac);
+    assert.equal(history.status,200);
+    const pageVersions = await history.json() as {versions:{versionId:string}[]};
+    assert.deepEqual(pageVersions.versions.map(v=>v.versionId), [archived.versionId,checkpoint.versionId]);
+    assert.deepEqual(await db.historyForContent(account,fileId,"other",archived.contentMac,"plain"), []);
+    assert.equal(await db.getPatch(account,archived.versionId), savedPatch);
+    assert.equal((await db.findFileVersion(account,archived.versionId))?.sealed, false);
+    await db.dropExcessHistory(account,fileId,1);
+    assert.equal(await db.getPatch(account,archived.versionId), undefined);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("mass deletion requires an exact revision set and stale approval rolls the whole batch back", async t => {
+  const dir = mkdtempSync(join(tmpdir(),"inkwell-delete-"));
+  const config = testConfig(dir, {storage:{kind:"database"},requireEncryption:false});
+  const db = await openDatabase(config);
+  t.after(async () => { await db.close(); rmSync(dir,{recursive:true,force:true}); });
+  const app = createApp({config,db});
+  const token = await devToken(app);
+  const account = (await db.findAccountByToken(token))!;
+  const vault = "mass-delete";
+  const ids = Array.from({length:50},(_,i)=>(i+1).toString(16).padStart(64,"0"));
+  for (const id of ids) {
+    const res = await authed(app,token,"PUT","/api/v1/objects/"+id,plainObject(vault,id,id));
+    assert.equal(res.status,200);
+  }
+  const batch = ids.slice(0,10);
+  const remove = (confirmed:boolean, expected?:Record<string,number>) =>
+    authed(app,token,"POST","/api/v1/deletions",{vault,ids:batch,localCount:40,confirmed,expected});
+  const revisions = Object.fromEntries(batch.map(id=>[id,1]));
+  assert.equal((await remove(false,revisions)).status,409);
+  assert.equal((await remove(true)).status,409);
+  assert.equal((await remove(true,{...revisions,[batch[9]]:2})).status,409);
+  const missing = "f".repeat(64);
+  const absent = await authed(app,token,"POST","/api/v1/deletions",{
+    vault,ids:[...batch,missing],localCount:39,confirmed:true,expected:{...revisions,[missing]:1},
+  });
+  assert.equal(absent.status,409);
+  assert.equal((await db.listObjects(account,vault)).length,50);
+  assert.equal((await remove(true,revisions)).status,200);
+  assert.equal((await db.listObjects(account,vault)).length,40);
+});
+
+test("automatic checks cache state per vault, page remote changes and deliver aged checkpoints without another request", async t => {
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-poll-"));
+  const config=testConfig(dir,{requireEncryption:false,storage:{kind:"database"}});
+  const db=await openDatabase(config);
+  t.after(async()=>{await db.close();rmSync(dir,{recursive:true,force:true});});
+  const app=createApp({config,db});
+  const owner=await db.upsertAccount(crypto.randomUUID(),"Owner");
+  const other=await db.upsertAccount(crypto.randomUUID(),"Other");
+  const token=await db.issueToken(owner.id,60000);
+  const name="notes";
+  const id=await db.createVault(owner.id,name,false);
+  const route="/api/v1/changes?vault="+id+"&check=auto&limit=1";
+  async function check(since:number,known="") {
+    const res=await authed(app,token,"GET",route+"&since="+since+"&known="+known);
+    assert.equal(res.status,200);
+    assert.match(res.headers.get("cache-control")??"",/no-store/);
+    const page=await res.json() as ChangesResponse;
+    assert.ok(page.check);
+    return {...page,check:page.check};
+  }
+  const first=await check(0);
+  assert.equal(first.check.state?.vaultId,id);
+  assert.equal(first.check.state?.encrypted,false);
+  assert.deepEqual(first.check.state?.limits,{maxFiles:0,maxBytes:0,trashDays:30,trashMaxFiles:200});
+  assert.deepEqual(first.check.state?.heads,{});
+  const again=await check(0,first.check.version);
+  assert.equal(again.check.state,undefined);
+  assert.deepEqual(again.changes,[]);
+  assert.deepEqual(again.check.flush,[]);
+  assert.equal((await authed(app,await db.issueToken(other.id,60000),"GET",route)).status,404);
+  assert.equal((await app.request(route)).status,401);
+  config.accessToken=crypto.randomUUID();
+  assert.equal((await authed(app,token,"GET",route)).status,403);
+  assert.equal((await app.request(route,{headers:{authorization:"Bearer "+token,"x-access-token":config.accessToken}})).status,200);
+  config.accessToken="";
+  config.batchSize=5;
+  const update=await check(0,first.check.version);
+  assert.equal(update.check.state?.batchSize,5);
+  await db.setVaultLimits(owner.id,id,99,0);
+  const limits=await check(0,update.check.version);
+  assert.equal(limits.check.state?.limits.maxFiles,99);
+
+  for (const ch of ["a","b"]) {
+    const mac=ch.repeat(64);
+    assert.equal((await authed(app,token,"PUT","/api/v1/objects/"+mac,plainObject(name,mac,ch))).status,200);
+  }
+  const page=await check(0,limits.check.version);
+  assert.equal(page.more,true);
+  assert.equal(page.cursor,1);
+  assert.equal(page.changes.length,1);
+  assert.ok(page.check.state);
+  const tail=await check(page.cursor,page.check.version);
+  assert.equal(tail.cursor,2);
+  assert.equal(tail.more,false);
+  assert.equal(tail.changes.length,1);
+  const fileId="a".repeat(64);
+  const latest=(await db.latestFileVersion(owner.id,fileId))!;
+  const versionId="c".repeat(64);
+  await db.insertFileVersion({...latest,versionId,kind:"delta",baseVersionId:latest.versionId,sealed:false,foldedInto:""});
+  await db.setVersionCreatedAt(versionId,Date.now()-26*3600000);
+  const due=await check(tail.cursor,tail.check.version);
+  assert.equal(due.check.state,undefined);
+  assert.deepEqual(due.changes,[]);
+  assert.deepEqual(due.check.flush,[fileId]);
+  const legacy=await authed(app,token,"GET","/api/v1/changes?vault="+id+"&since=2");
+  assert.equal((await legacy.json() as ChangesResponse).check,undefined);
+});
+
+test("vault encryption is owner-scoped, proof-gated and cannot publish an incomplete conversion",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-encryption-"));
+  const config=testConfig(dir,{requireEncryption:false,storage:{kind:"database"}});
+  const db=await openDatabase(config);
+  t.after(async()=>{await db.close();rmSync(dir,{recursive:true,force:true});});
+  const app=createApp({config,db});
+  const owner=await db.upsertAccount(crypto.randomUUID(),"Owner");
+  const other=await db.upsertAccount(crypto.randomUUID(),"Other");
+  const token=await db.issueToken(owner.id,60000);
+  const name="notes";
+  const id=await db.createVault(owner.id,name,false);
+  const path="/api/v1/vaults/"+id+"/encryption";
+  const {createHash,randomBytes}=await import("node:crypto");
+  const proof=randomBytes(32).toString("base64url");
+  const box={v:1,salt:randomBytes(16).toString("base64"),iv:randomBytes(12).toString("base64"),
+    ct:randomBytes(96).toString("base64"),guard:createHash("sha256").update(proof).digest("hex")};
+  const post=(body:unknown)=>authed(app,token,"POST",path,body);
+  assert.equal((await app.request(path)).status,401);
+  const foreign=await db.issueToken(other.id,60000);
+  assert.equal((await authed(app,foreign,"GET",path)).status,404);
+  assert.equal((await authed(app,foreign,"POST",path,{action:"encrypt",cursor:0,box,proof})).status,404);
+  assert.equal((await post({action:"encrypt",cursor:0,box,proof,password:"do not upload"})).status,400);
+  assert.equal((await post({action:"encrypt",cursor:0,box,proof:"x".repeat(43)})).status,403);
+  assert.equal((await db.encryptionState(owner.id,id)).encrypted,false);
+  const mac="c".repeat(64);
+  assert.equal((await authed(app,token,"PUT","/api/v1/objects/"+mac,plainObject(name,mac,"text"))).status,200);
+  assert.equal((await post({action:"encrypt",cursor:0,box,proof})).status,409);
+  assert.equal((await post({action:"encrypt",cursor:1,box,proof})).status,200);
+  const read=await authed(app,token,"GET",path);
+  assert.match(read.headers.get("cache-control")??"",/no-store/);
+  const state=await read.json() as import("../shared/src/protocol").EncryptionState;
+  assert.equal(state.encrypted,true);
+  assert.equal(state.conversion,"encrypt");
+  assert.equal(state.plain,1);
+  assert.deepEqual(state.box,box);
+  assert.ok(!JSON.stringify(state).includes(proof));
+  assert.equal((await post({action:"finish",cursor:1,proof})).status,409);
+  assert.equal((await post({action:"cancel-pending",cursor:1})).status,409);
+  assert.equal((await post({action:"decrypt",cursor:1,proof})).status,409);
+  await assert.rejects(db.deleteObjects(owner.id,[mac],name),/conversion/);
+  assert.equal((await db.listObjects(owner.id,name)).length,1);
+});
+
+test("an empty vault requires a valid unlock proof to disable encryption and honors required encryption",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-empty-"));
+  const config=testConfig(dir,{requireEncryption:false,storage:{kind:"database"}});
+  const db=await openDatabase(config);
+  t.after(async()=>{await db.close();rmSync(dir,{recursive:true,force:true});});
+  const app=createApp({config,db});
+  const owner=await db.upsertAccount(crypto.randomUUID(),"Owner");
+  const token=await db.issueToken(owner.id,60000);
+  const id=await db.createVault(owner.id,"empty",true);
+  const path="/api/v1/vaults/"+id+"/encryption";
+  const post=(body:object)=>authed(app,token,"POST",path,{cursor:0,...body});
+  const {createHash,randomBytes}=await import("node:crypto");
+  const proof=randomBytes(32).toString("base64url");
+  const box={v:1,salt:randomBytes(16).toString("base64"),iv:randomBytes(12).toString("base64"),
+    ct:randomBytes(96).toString("base64"),guard:createHash("sha256").update(proof).digest("hex")};
+  assert.equal((await post({action:"cancel-pending"})).status,200);
+  assert.equal((await post({action:"encrypt",box,proof})).status,200);
+  assert.equal((await post({action:"cancel-pending"})).status,409);
+  assert.equal((await post({action:"decrypt",proof:"b".repeat(43)})).status,403);
+  config.requireEncryption=true;
+  assert.equal((await post({action:"decrypt",proof})).status,403);
+  config.requireEncryption=false;
+  assert.equal((await post({action:"decrypt",proof})).status,200);
+  assert.equal((await db.encryptionState(owner.id,id)).encrypted,false);
 });

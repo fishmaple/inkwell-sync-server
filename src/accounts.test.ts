@@ -91,6 +91,7 @@ test("password login, rename, trash, limits, and session expiry", async () => {
     const deleted = await authed(app, session.apiToken, "POST", "/api/v1/deletions", {
       vault,
       ids: [fileId],
+      confirmed: true, expected: { [fileId]: second.rev },
       localCount: 1,
     });
     assert.equal(deleted.status, 200);
@@ -104,6 +105,30 @@ test("password login, rename, trash, limits, and session expiry", async () => {
     await db.putUploadGrant(account.id, fileId, 10, "server", Date.now() - 1000);
     assert.equal(await sweepExpiredUploads(config, db), 1);
     assert.equal(await db.getUploadGrant(account.id, fileId), undefined);
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent clone destinations never share an id or upgrade the winner's encryption", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inkwell-clone-"));
+  const db = await openDatabase(testConfig(dir, { requireEncryption: false }));
+  try {
+    const owner = await db.upsertAccount("clone-owner", "owner");
+    const other = await db.upsertAccount("clone-other", "other");
+    const [first, second] = await Promise.all([
+      db.createVault(owner.id, "snapshot", false),
+      db.createVault(owner.id, "snapshot", true),
+    ]);
+    assert.notEqual(first, "duplicate");
+    assert.equal(second, "duplicate");
+    assert.deepEqual(await db.findVaultByName(owner.id, "snapshot"), {
+      id: first, name: "snapshot", encrypted: false,
+    });
+    const independent = await db.createVault(other.id, "snapshot", true);
+    assert.notEqual(independent, "duplicate");
+    assert.notEqual(independent, first);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

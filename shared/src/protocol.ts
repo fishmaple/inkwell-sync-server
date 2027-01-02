@@ -3,9 +3,10 @@
 export const PUBLIC_SERVER_HOST = "https://e2e.fishmaple.cn";
 
 export const PROTOCOL_VERSION = 1;
-export const MIN_SECRET_LENGTH = 16;
+export const MIN_SECRET_LENGTH = 6;
 export const MAX_FILE_BYTES = 256 * 1024 * 1024;
-export const MAX_BODY_BYTES = 320 * 1024 * 1024;
+// Reserve space for base64 expansion, encryption overhead and the JSON envelope.
+export const MAX_BODY_BYTES = Math.ceil((MAX_FILE_BYTES + 16) / 3) * 4 + 1024 * 1024;
 export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const DEVICE_TTL_MS = 5 * 60 * 1000;
 export const PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -49,7 +50,33 @@ export interface Manifest {
   cursor?: number;
 }
 
+/** Only the authenticated, password-wrapped vault key is stored by the server. */
+export interface VaultKeyBox extends Envelope {
+  salt: string;
+  guard: string;
+}
+export type Conversion = "encrypt" | "decrypt";
+export interface EncryptionState {
+  id: string;
+  encrypted: boolean;
+  conversion: Conversion | "";
+  box: VaultKeyBox | null;
+  cursor: number;
+  plain: number;
+  sealed: number;
+  hasProtectedData: boolean;
+  requireEncryption: boolean;
+}
+export interface EncryptionCommand {
+  action: Conversion | "finish" | "cancel-pending";
+  cursor: number;
+  proof?: string;
+  box?: VaultKeyBox;
+}
+
 export interface ObjectPayload {
+  conversionProof?: string;
+  skipHistory?: boolean;
   vault: string;
   vaultId?: string;
   pathCipher: PayloadCipher;
@@ -94,7 +121,37 @@ export interface ChangeEntry {
   encoding: Encoding;
 }
 
+export interface SyncLimits {
+  trashDays: number;
+  trashMaxFiles: number;
+  maxFiles: number;
+  maxBytes: number;
+}
+
+/** Cached only for this account, vault, configuration and change-log head. */
+export interface SyncCheckState {
+  vaultId: string;
+  vaultName: string;
+  encrypted: boolean;
+  conversion?: Conversion | "";
+  keyTag?: string;
+  requireEncryption: boolean;
+  batchSize: number;
+  syncPolicy?: SyncPolicy;
+  limits: SyncLimits;
+  heads: Record<string, DeltaHead>;
+}
+
+export interface SyncCheck {
+  version: string;
+  state?: SyncCheckState;
+  now: number;
+  /** Time can make a checkpoint due without advancing the change log. */
+  flush: string[];
+}
+
 export interface ChangesResponse {
+  check?: SyncCheck;
   since: number;
   cursor: number;
   more: boolean;
@@ -115,6 +172,11 @@ export interface SignedTransfer {
 }
 
 export interface SyncPolicy {
+  deleteLimit?: number;
+  deletePercent?: number;
+  deleteMin?: number;
+  emptyWriteLimit?: number;
+  overwriteLimit?: number;
   checkpointBytes: number;
   inlineBytes: number;
   deltaBytes: number;

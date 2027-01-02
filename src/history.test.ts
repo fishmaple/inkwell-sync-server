@@ -107,9 +107,6 @@ test("restore writes a new tip revision and plaintext wipe leaves ciphertext ver
     const blocked = await authed(app, token, "POST", `/api/v1/vaults/${earlyId}/plaintext-history`);
     assert.equal(blocked.status, 409);
 
-    const encrypted = await authed(app, token, "PUT", `/api/v1/objects/${OTHER}`, cipherObject("库", "cc".repeat(32), null));
-    assert.equal(encrypted.status, 200, await encrypted.clone().text());
-
     const listed = await authed(app, token, "GET", `/api/v1/files/${FILE}/versions?vault=${encodeURIComponent("库")}`);
     const versions = (await listed.json() as VersionListResponse).versions;
     const plainFirst = versions.find((version) => version.contentMac === "aa".repeat(32));
@@ -163,6 +160,14 @@ test("restore writes a new tip revision and plaintext wipe leaves ciphertext ver
     assert.equal(fetched.status, 200);
     assert.match(await fetched.text(), /"v":0/);
 
+    const encrypted = await authed(app, token, "PUT", `/api/v1/objects/${OTHER}`, cipherObject("库", "cc".repeat(32), null));
+    assert.equal(encrypted.status, 200, await encrypted.clone().text());
+
+    // A plaintext version must not silently switch a protected vault back.
+    const mixed = await authed(app, token, "POST", `/api/v1/files/${FILE}/versions/${plainFirst.versionId}/restore`, {
+      vaultId, parentRev: 3,
+    });
+    assert.equal(mixed.status,409);
     const wiped = await authed(app, token, "POST", `/api/v1/vaults/${vaultId}/plaintext-history`);
     assert.equal(wiped.status, 200, await wiped.clone().text());
     assert.ok((await wiped.json() as { deleted: number }).deleted >= 1);
@@ -765,3 +770,43 @@ async function authed(
     body: bodyText || undefined,
   });
 }
+
+test("timeline follows per-vault cursors and deletion time, preserving old paths without copying data",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-time-"));
+  const config=testConfig(dir), db=await openDatabase(config);
+  t.after(async()=>{await db.close();rmSync(dir,{recursive:true,force:true})});
+  const app=createApp({config,db});
+  const token=await devToken(app);
+  const account=await (await authed(app,token,"GET","/api/v1/account")).json() as {accountId:string};
+  const vault="records";
+  const id=await db.createVault(account.accountId,vault,false);
+  const path="/api/v1/vaults/"+id+"/timeline";
+  const get=async (query="")=>{
+    const r=await authed(app,token,"GET",path+query);
+    assert.equal(r.status,200);
+    return r.json() as Promise<{cursor:number;files:{source:string;pathCipher:unknown}[];now:number}>;
+  };
+  const first=plainObject(vault,"a".repeat(64),"one",null,{syncTrigger:"manual"});
+  assert.equal((await authed(app,token,"PUT","/api/v1/objects/"+FILE,first)).status,200);
+  const bookmark=await get("?summary=1");
+  assert.equal(bookmark.cursor,1);
+  assert.equal(bookmark.files,undefined);
+  await new Promise(r=>setTimeout(r,5));
+  const second={...plainObject(vault,"b".repeat(64),"two",1,{syncTrigger:"manual"}),pathCipher:{v:0,raw:Buffer.from("new.md").toString("base64")},renamed:true};
+  assert.equal((await authed(app,token,"PUT","/api/v1/objects/"+FILE,second)).status,200);
+  assert.deepEqual((await get("?at="+bookmark.now)).files[0].pathCipher,first.pathCipher);
+  assert.equal((await get("?cursor=1")).files[0].source,"history");
+  assert.equal((await get()).files[0].source,"live");
+  assert.equal((await authed(app,token,"GET",path+"?cursor=99")).status,400);
+  await db.deleteObjects(account.accountId,[FILE],vault);
+  assert.equal((await get()).files.length,0);
+  assert.equal((await get("?cursor=2")).files[0].source,"trash");
+  assert.equal((await authed(app,token,"GET",path+"?trash="+FILE)).status,200);
+  const other=await db.upsertAccount("other-timeline","owner");
+  const stranger=await db.issueToken(other.id,60000);
+  assert.equal((await authed(app,stranger,"GET",path+"?trash="+FILE)).status,404);
+  assert.equal((await authed(app,stranger,"GET",path)).status,404);
+  assert.equal((await db.listFileVersions(account.accountId,FILE,vault,10)).length,2);
+  await db.deletePlaintextVersions(account.accountId,vault);
+  assert.equal((await get("?cursor=1")).files[0].pathCipher,null);
+});

@@ -321,3 +321,25 @@ test("a stalled R2 copy holds no SQLite lock and a losing upload cannot replace 
     assert.equal((await db.findObject(account,smallId))?.contentMac,"c".repeat(64));
   } finally { resume.resolve(); await db.close(); }
 });
+
+test("switching file and database layouts preserves history checkpoints as well as current bodies", async t => {
+  const dir=mkdtempSync(join(tmpdir(),"inkwell-checkpoints-"));
+  const file=config(dir,{kind:"file"}), database=config(dir,{kind:"database"});
+  const db=await openDatabase(file);
+  t.after(async()=>{ await db.close(); (await import("node:fs")).rmSync(dir,{recursive:true,force:true}); });
+  const {createBlobStore}=await import("./storage");
+  const {prepareLayout}=await import("./migrate");
+  const original=createBlobStore(file,db);
+  await prepareLayout(file,db);
+  await original.put(account,largeId,"current");
+  await original.putVersion(account,smallId,"historical");
+  await prepareLayout(database,db);
+  const target=createBlobStore(database,db);
+  assert.equal(await target.get(account,largeId),"current");
+  assert.equal(await target.getVersion(account,smallId),"historical");
+  const another="c".repeat(64);
+  await target.putVersion(account,another,"db history");
+  await prepareLayout(file,db);
+  assert.equal(await original.getVersion(account,smallId),"historical");
+  assert.equal(await original.getVersion(account,another),"db history");
+});

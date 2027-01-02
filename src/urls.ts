@@ -264,7 +264,7 @@ export async function discardUpload(config: AppConfig, db: SyncDb, account: stri
   await db.completeBlobCleanup(account,"upload",upload);
 }
 
-async function downloadLink(
+export async function downloadLink(
   config: AppConfig,
   db: SyncDb,
   accountId: string,

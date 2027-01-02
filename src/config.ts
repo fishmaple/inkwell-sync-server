@@ -133,6 +133,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     adminKey: env.ADMIN_KEY?.trim() ?? "",
     batchSize,
     syncPolicy: {
+      deleteLimit: threshold("SYNC_DELETE_LIMIT", 100),
+      deletePercent: Math.min(100, threshold("SYNC_DELETE_PERCENT", 20)),
+      deleteMin: threshold("SYNC_DELETE_MIN", 10),
+      emptyWriteLimit: threshold("SYNC_EMPTY_WRITE_LIMIT", 10),
+      overwriteLimit: threshold("SYNC_OVERWRITE_LIMIT", 100),
       checkpointBytes: threshold("SYNC_CHECKPOINT_MAX_BYTES", 524288),
       inlineBytes: storage.kind === "r2" ? storage.inlineMaxBytes : 0,
       deltaBytes: threshold("SYNC_DELTA_MAX_BYTES", 10240),
